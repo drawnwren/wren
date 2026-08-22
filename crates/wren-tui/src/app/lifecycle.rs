@@ -7,7 +7,19 @@ impl App {
         let wal = document.presentation_path().map(LocalWal::for_document).transpose().context("locate recovery WAL")?;
         #[cfg(test)]
         let wal = None;
-        Self::from_opened(document, opened, line, wal)
+        let mut app = Self::from_opened(document, opened, line, wal)?;
+        app.schedule_workspace_lsp_start();
+        Ok(app)
+    }
+
+    #[cfg(feature = "benchmarking")]
+    pub(super) fn open_with_benchmark_lsp(path: &Path, server: LanguageServerInvocation) -> Result<Self> {
+        let (document, opened) = open_document(Some(path))?;
+        let wal = document.presentation_path().map(LocalWal::for_document).transpose().context("locate recovery WAL")?;
+        let mut app = Self::from_opened(document, opened, None, wal)?;
+        app.benchmark_lsp_server = Some(server);
+        app.schedule_workspace_lsp_start();
+        Ok(app)
     }
 
     pub(super) fn from_opened(document: LocalDocument, opened: OpenedDocument, line: Option<usize>, wal: Option<LocalWal>) -> Result<Self> {
@@ -50,6 +62,7 @@ impl App {
             provider_refresh_ranges: BTreeMap::new(),
             provider_pending_transactions: BTreeMap::new(),
             provider_resync_required: BTreeSet::new(),
+            provider_viewport_syntax: BTreeSet::new(),
             decorations: BTreeMap::new(),
             semantic_decorations: BTreeMap::new(),
             prompt: None,
@@ -61,6 +74,8 @@ impl App {
             save_conflict: None,
             message: messages.join("; "),
             debug_messages: Vec::new(),
+            status_overlays: RefCell::new(Vec::with_capacity(16)),
+            search_decoration_cache: RefCell::new(Vec::with_capacity(16)),
             tasks: TaskRunner::new(1, wren_scheduling::RuntimeLimits::default().task_slots.saturating_sub(1))?,
             active_task: None,
             next_task_id: 1,
@@ -90,9 +105,11 @@ impl App {
             snippet_stops: Vec::new(),
             snippet_stop_index: 0,
             lsp_completion: None,
+            lsp_worker: LspWorker::start()?,
             lsps: Vec::new(),
             lsp_job: None,
-            lsp_start_due: None,
+            #[cfg(feature = "benchmarking")]
+            benchmark_lsp_server: None,
             lsp_semantic_dirty: false,
             pending_lsp_request: None,
             leader_keys: None,
@@ -126,10 +143,6 @@ impl App {
         app.prime_active_syntax();
         app.prepare_realtime_paths()?;
         app.active.editor.prepare_realtime_navigation();
-        // Automatic analysis begins after the first idle window. Explicit LSP
-        // actions still start it immediately, while continuous input never
-        // competes with server startup for an interactive frame.
-        app.schedule_workspace_lsp_start();
         Ok(app)
     }
 

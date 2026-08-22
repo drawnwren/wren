@@ -34,6 +34,7 @@ impl EngineFrame {
 pub struct FrameText {
     snapshot: Arc<FrameSnapshot>,
     previous_snapshot: Option<Weak<FrameSnapshot>>,
+    previous_transaction: Option<Transaction>,
     single_line_change: Option<FrameTextChange>,
 }
 
@@ -69,17 +70,31 @@ impl FrameText {
         Self {
             snapshot: Arc::new(FrameSnapshot { text, materialized: OnceLock::new(), materializations: AtomicUsize::new(0) }),
             previous_snapshot: None,
+            previous_transaction: None,
             single_line_change: None,
         }
     }
 
     fn following(&self, transaction: &Transaction) -> Self {
+        let single_line_change = self.single_line_change(transaction);
+        if let (Some(previous), Some(forward)) = (self.previous_snapshot.as_ref().and_then(Weak::upgrade), self.previous_transaction.as_ref())
+            && forward.is_mapping_inverse(transaction)
+            && transactions_restore_snapshot(&previous.text, &self.snapshot.text, forward, transaction)
+        {
+            return Self {
+                snapshot: previous,
+                previous_snapshot: Some(Arc::downgrade(&self.snapshot)),
+                previous_transaction: Some(transaction.clone()),
+                single_line_change,
+            };
+        }
         let mut text = self.snapshot.text.clone();
         text.apply(transaction);
         Self {
             snapshot: Arc::new(FrameSnapshot { text, materialized: OnceLock::new(), materializations: AtomicUsize::new(0) }),
             previous_snapshot: Some(Arc::downgrade(&self.snapshot)),
-            single_line_change: self.single_line_change(transaction),
+            previous_transaction: Some(transaction.clone()),
+            single_line_change,
         }
     }
 
@@ -274,6 +289,28 @@ impl FrameText {
     }
 }
 
+fn transactions_restore_snapshot(previous: &DefaultText, current: &DefaultText, forward: &Transaction, inverse: &Transaction) -> bool {
+    forward.edits().iter().zip(inverse.edits()).all(|(forward, inverse)| {
+        text_range_eq(current, inverse.range.clone(), &forward.insert) && text_range_eq(previous, forward.range.clone(), &inverse.insert)
+    })
+}
+
+fn text_range_eq(text: &DefaultText, range: Range<usize>, expected: &str) -> bool {
+    if range.len() != expected.len() {
+        return false;
+    }
+    let mut offset = 0_usize;
+    let mismatch = text.visit_chunks(range, |chunk| {
+        let end = offset.saturating_add(chunk.len());
+        if expected.get(offset..end) != Some(chunk) {
+            return ControlFlow::Break(());
+        }
+        offset = end;
+        ControlFlow::Continue(())
+    });
+    mismatch.is_none() && offset == expected.len()
+}
+
 impl FrameTextCursor<'_> {
     /// Current byte position in the snapshot.
     #[must_use]
@@ -292,16 +329,20 @@ impl FrameTextCursor<'_> {
         self.text.character_at(previous)
     }
 
-    /// Returns the character at the current position and advances past it.
-    pub fn next(&mut self) -> Option<char> {
-        let character = self.text.character_at(self.byte)?;
-        self.byte += character.len_utf8();
-        Some(character)
-    }
-
     /// Repositions the cursor on the preceding character boundary.
     pub fn seek(&mut self, byte: usize) {
         self.byte = self.text.floor_char_boundary(byte);
+    }
+}
+
+impl Iterator for FrameTextCursor<'_> {
+    type Item = char;
+
+    /// Returns the character at the current position and advances past it.
+    fn next(&mut self) -> Option<Self::Item> {
+        let character = self.text.character_at(self.byte)?;
+        self.byte += character.len_utf8();
+        Some(character)
     }
 }
 
@@ -389,7 +430,19 @@ mod tests {
         let inverse = forward.invert(&[Box::from("")]).expect("inverse transaction");
         let restored = edited.edited(&inverse).expect("restored snapshot");
 
-        assert!(!restored.same_snapshot(&original));
+        assert!(restored.same_snapshot(&original));
         assert_eq!(restored.materialize_for_task(), original.materialize_for_task());
+    }
+
+    #[test]
+    fn mapping_inverse_with_different_text_does_not_restore_the_previous_snapshot() {
+        let original = FrameText::from("abc");
+        let forward = Transaction::new(DocumentRevision::new(0), vec![Edit::new(1..2, "x")]).expect("forward transaction");
+        let edited = original.edited(&forward).expect("edited snapshot");
+        let different = Transaction::new(DocumentRevision::new(1), vec![Edit::new(1..2, "y")]).expect("different transaction");
+        let changed = edited.edited(&different).expect("changed snapshot");
+
+        assert!(!changed.same_snapshot(&original));
+        assert_eq!(changed.slice(0..changed.len()), "ayc");
     }
 }

@@ -181,6 +181,11 @@ impl TextStore for CropText {
 #[derive(Clone)]
 pub struct MmapPieceText {
     base: PieceBase,
+    /// Newline byte offsets in the immutable base generation. Every snapshot
+    /// shares this index; edited pieces translate their source ranges through
+    /// it without rescanning the mapped file or cloning a document-sized
+    /// line-start table.
+    base_newlines: Arc<[usize]>,
     pieces: Vec<TextPiece>,
     len: usize,
 }
@@ -191,7 +196,7 @@ enum PieceBase {
     Mapped(Arc<MemoryMappedFile>),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum TextPiece {
     Base(Range<usize>),
     Added { text: Arc<str>, range: Range<usize> },
@@ -214,23 +219,55 @@ impl MmapPieceText {
         if len == 0 {
             return Ok(Self::from_string(String::new()));
         }
-        {
+        let base_newlines = {
             let bytes = mapped.as_slice(0, mapped.len()).map_err(|error| io::Error::other(error.to_string()))?;
             std::str::from_utf8(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        }
-        Ok(Self { base: PieceBase::Mapped(Arc::new(mapped)), pieces: vec![TextPiece::Base(0..len)], len })
+            bytes.iter().enumerate().filter_map(|(byte, value)| (*value == b'\n').then_some(byte)).collect::<Arc<[_]>>()
+        };
+        Ok(Self { base: PieceBase::Mapped(Arc::new(mapped)), base_newlines, pieces: vec![TextPiece::Base(0..len)], len })
     }
 
     #[must_use]
     pub fn from_string(text: String) -> Self {
         let len = text.len();
+        let base_newlines = text.bytes().enumerate().filter_map(|(byte, value)| (value == b'\n').then_some(byte)).collect::<Arc<[_]>>();
         let base = Arc::from(text);
-        Self { base: PieceBase::Owned(base), pieces: (len > 0).then_some(TextPiece::Base(0..len)).into_iter().collect(), len }
+        Self { base: PieceBase::Owned(base), base_newlines, pieces: (len > 0).then_some(TextPiece::Base(0..len)).into_iter().collect(), len }
     }
 
     fn piece_len(piece: &TextPiece) -> usize {
         match piece {
             TextPiece::Base(range) | TextPiece::Added { range, .. } => range.end.saturating_sub(range.start),
+        }
+    }
+
+    fn piece_newline_count_in(&self, piece: &TextPiece, local: Range<usize>) -> usize {
+        match piece {
+            TextPiece::Base(source) => {
+                let start = source.start.saturating_add(local.start.min(source.len()));
+                let end = source.start.saturating_add(local.end.min(source.len())).max(start);
+                let first = self.base_newlines.partition_point(|byte| *byte < start);
+                let after = self.base_newlines.partition_point(|byte| *byte < end);
+                after.saturating_sub(first)
+            }
+            TextPiece::Added { text, range: source } => {
+                let start = source.start.saturating_add(local.start.min(source.len()));
+                let end = source.start.saturating_add(local.end.min(source.len())).max(start);
+                text.get(start..end).map_or(0, |slice| slice.bytes().filter(|byte| *byte == b'\n').count())
+            }
+        }
+    }
+
+    fn piece_nth_newline(&self, piece: &TextPiece, ordinal: usize) -> Option<usize> {
+        match piece {
+            TextPiece::Base(source) => {
+                let first = self.base_newlines.partition_point(|byte| *byte < source.start);
+                let byte = *self.base_newlines.get(first.saturating_add(ordinal))?;
+                (byte < source.end).then_some(byte.saturating_sub(source.start))
+            }
+            TextPiece::Added { text, range: source } => {
+                text.get(source.clone())?.bytes().enumerate().filter_map(|(byte, value)| (value == b'\n').then_some(byte)).nth(ordinal)
+            }
         }
     }
 
@@ -314,6 +351,37 @@ impl MmapPieceText {
         self.pieces.len()
     }
 
+    fn shares_base_with(&self, other: &Self) -> bool {
+        match (&self.base, &other.base) {
+            (PieceBase::Owned(left), PieceBase::Owned(right)) => Arc::ptr_eq(left, right),
+            (PieceBase::Mapped(left), PieceBase::Mapped(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    fn coalesce_adjacent_pieces(&mut self) {
+        let mut coalesced = Vec::with_capacity(self.pieces.len());
+        for piece in self.pieces.drain(..) {
+            let merged = match (coalesced.last_mut(), &piece) {
+                (Some(TextPiece::Base(left)), TextPiece::Base(right)) if left.end == right.start => {
+                    left.end = right.end;
+                    true
+                }
+                (Some(TextPiece::Added { text: left_text, range: left }), TextPiece::Added { text: right_text, range: right })
+                    if Arc::ptr_eq(left_text, right_text) && left.end == right.start =>
+                {
+                    left.end = right.end;
+                    true
+                }
+                _ => false,
+            };
+            if !merged {
+                coalesced.push(piece);
+            }
+        }
+        self.pieces = coalesced;
+    }
+
     fn replace(&mut self, range: Range<usize>, insert: &str) {
         let start = range.start.min(self.len);
         let end = range.end.min(self.len).max(start);
@@ -323,6 +391,7 @@ impl MmapPieceText {
         let end_index = self.piece_index_at(end);
         let replacement = (!insert.is_empty()).then(|| TextPiece::Added { text: Arc::from(insert), range: 0..insert.len() });
         self.pieces.splice(start_index..end_index, replacement);
+        self.coalesce_adjacent_pieces();
         self.len = self.len.saturating_sub(end.saturating_sub(start)).saturating_add(insert.len());
     }
 }
@@ -339,7 +408,7 @@ impl TextStore for MmapPieceText {
     }
 
     fn content_eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.slice(0..self.len) == other.slice(0..other.len)
+        self.len == other.len && ((self.shares_base_with(other) && self.pieces == other.pieces) || self.slice(0..self.len) == other.slice(0..other.len))
     }
 
     fn is_char_boundary(&self, byte: usize) -> bool {
@@ -355,8 +424,9 @@ impl TextStore for MmapPieceText {
             let piece_end = cursor.saturating_add(piece_len);
             if cursor <= start && end <= piece_end {
                 return match (piece, &self.base) {
-                    (TextPiece::Base(source), PieceBase::Owned(text)) => text.get(source.start + start - cursor..source.start + end - cursor),
-                    (TextPiece::Added { text, range: source }, _) => text.get(source.start + start - cursor..source.start + end - cursor),
+                    (TextPiece::Base(source), PieceBase::Owned(text)) | (TextPiece::Added { text, range: source }, _) => {
+                        text.get(source.start + start - cursor..source.start + end - cursor)
+                    }
                     (TextPiece::Base(_), PieceBase::Mapped(_)) => None,
                 };
             }
@@ -403,10 +473,15 @@ impl TextStore for MmapPieceText {
 
     fn line_of_byte(&self, byte: usize) -> usize {
         let mut lines = 0;
-        let _ = self.visit_chunks(0..byte.min(self.len), |chunk| {
-            lines += chunk.bytes().filter(|byte| *byte == b'\n').count();
-            ControlFlow::<()>::Continue(())
-        });
+        let mut remaining = byte.min(self.len);
+        for piece in &self.pieces {
+            if remaining == 0 {
+                break;
+            }
+            let take = remaining.min(Self::piece_len(piece));
+            lines += self.piece_newline_count_in(piece, 0..take);
+            remaining -= take;
+        }
         lines
     }
 
@@ -414,23 +489,18 @@ impl TextStore for MmapPieceText {
         if line == 0 {
             return 0;
         }
-        let mut lines = 0;
-        let mut offset = 0;
-        let mut found = None;
-        let _ = self.visit_chunks(0..self.len, |chunk| {
-            for (index, byte) in chunk.bytes().enumerate() {
-                if byte == b'\n' {
-                    lines += 1;
-                    if lines == line {
-                        found = Some(offset + index + 1);
-                        return ControlFlow::Break(());
-                    }
-                }
+        let mut remaining = line;
+        let mut offset = 0_usize;
+        for piece in &self.pieces {
+            let piece_len = Self::piece_len(piece);
+            let newlines = self.piece_newline_count_in(piece, 0..piece_len);
+            if remaining <= newlines {
+                return self.piece_nth_newline(piece, remaining - 1).map_or(self.len, |byte| offset.saturating_add(byte).saturating_add(1));
             }
-            offset += chunk.len();
-            ControlFlow::Continue(())
-        });
-        found.unwrap_or(self.len)
+            remaining -= newlines;
+            offset = offset.saturating_add(piece_len);
+        }
+        self.len
     }
 
     fn apply(&mut self, transaction: &Transaction) {
@@ -676,6 +746,21 @@ mod tests {
     }
 
     #[test]
+    fn mapped_piece_inverse_edit_restores_shared_clean_shape() {
+        let mut text = MmapPieceText::from_string("alpha\nbeta\ngamma\n".to_owned());
+        let clean = text.clone();
+        let insert = Transaction::new(DocumentRevision::new(0), vec![Edit::new(8..8, "x")]).expect("insert transaction");
+        text.apply(&insert);
+        assert!(!text.content_eq(&clean));
+
+        let delete = Transaction::new(DocumentRevision::new(1), vec![Edit::new(8..9, "")]).expect("delete transaction");
+        text.apply(&delete);
+
+        assert_eq!(text.pieces.len(), 1);
+        assert!(text.content_eq(&clean));
+    }
+
+    #[test]
     fn chunk_visitors_return_bounded_segments_and_can_stop_early() {
         let text = CropText::from_reader(Cursor::new("alpha\nβeta\ngamma")).expect("text");
         let mut visited = String::new();
@@ -708,14 +793,21 @@ mod tests {
 
             let mut ropey = RopeyText::from_reader(Cursor::new(&source)).expect("ropey loads");
             let mut crop = CropText::from_reader(Cursor::new(&source)).expect("crop loads");
+            let mut mapped = MmapPieceText::from_reader(Cursor::new(&source)).expect("mapped piece loads");
             let mut piece = PieceTreeStub::from_reader(Cursor::new(&source)).expect("piece loads");
             ropey.apply(&transaction);
             crop.apply(&transaction);
+            mapped.apply(&transaction);
             piece.apply(&transaction);
 
             prop_assert_eq!(ropey.slice(0..ropey.len_bytes()), expected.as_str());
             prop_assert_eq!(crop.slice(0..crop.len_bytes()), expected.as_str());
+            prop_assert_eq!(mapped.slice(0..mapped.len_bytes()), expected.as_str());
             prop_assert_eq!(piece.slice(0..piece.len_bytes()), expected.as_str());
+            let expected_starts = std::iter::once(0)
+                .chain(expected.bytes().enumerate().filter_map(|(byte, value)| (value == b'\n').then_some(byte + 1)))
+                .collect::<Vec<_>>();
+            prop_assert_eq!(mapped.line_starts(), expected_starts);
         }
     }
 }

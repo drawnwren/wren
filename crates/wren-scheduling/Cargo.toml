@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 qos-threads.workspace = true
+thread-priority.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2-foundation.workspace = true

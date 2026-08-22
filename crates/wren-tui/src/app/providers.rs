@@ -1,10 +1,12 @@
 use super::*;
 
 impl App {
-    /// Install the local Tree-sitter baseline before the first frame for a
-    /// normal document. LSP semantic tokens remain fully asynchronous and
-    /// refine these spans when the language server responds.
+    /// Install syntax before the first frame. Bounded documents use the local
+    /// Tree-sitter baseline; larger buffers use the parser-free keyword pass
+    /// and immediately queue exact provider refinement. LSP semantic tokens
+    /// remain fully asynchronous in both cases.
     pub(super) fn prime_active_syntax(&mut self) {
+        const SYNCHRONOUS_TREE_SITTER_LIMIT_BYTES: usize = 512 * 1024;
         let revision = self.active.editor.revision();
         if self.decorations.get(&self.active.buffer_id).is_some_and(|state| state.revision == revision) {
             return;
@@ -16,15 +18,20 @@ impl App {
         let language_id = bundle.language_id.clone();
         let frame = self.active.editor.frame();
         let text = frame.text.materialize_for_task();
-        let spans = provider_decorations(highlight_text(&text, &language_id));
+        let exact = text.len() <= SYNCHRONOUS_TREE_SITTER_LIMIT_BYTES;
+        let spans = provider_decorations(if exact { highlight_text(&text, &language_id) } else { lexical_highlight_text(&text) });
         self.decorations.insert(self.active.buffer_id, BufferDecorations::new(revision, spans));
         self.provider_refresh_ranges.entry(self.active.document_id).or_insert_with(|| Vec::with_capacity(4));
+        if !exact {
+            self.provider_viewport_syntax.insert(self.active.document_id);
+            self.provider_resync_required.insert(self.active.document_id);
+        }
     }
 
-    /// Reparse a bounded context around changed lines before the next frame.
-    /// Existing full-buffer spans have already been transaction-mapped, so
-    /// newly typed syntax appears immediately without a remote LSP round trip
-    /// or a whole-file parse on every keypress.
+    /// Map the current syntax baseline through an edit and queue the affected
+    /// lines for the asynchronous provider. Existing colors remain stable for
+    /// the next frame, while Tree-sitter parse/query work stays out of the
+    /// realtime input path.
     pub(super) fn refresh_changed_syntax(&mut self, transactions: &[Transaction]) {
         if transactions.iter().all(Transaction::is_empty) {
             return;
@@ -39,8 +46,7 @@ impl App {
             pending_transactions.extend(transactions.iter().cloned());
         }
         let frame = self.active.editor.frame();
-        let language_id = language_bundle(self.active.document.presentation_path()).language_id;
-        let (mut targets, replacement) = changed_syntax_batch(&frame.text, transactions, &language_id);
+        let mut targets = changed_syntax_targets(&frame.text, transactions);
         if targets.is_empty() {
             return;
         }
@@ -58,10 +64,11 @@ impl App {
                 };
                 state.map_through(transaction, next);
             }
-            state.replace_ranges(revision, &targets, replacement);
         } else {
-            let text = frame.text.materialize_for_task();
-            *state = BufferDecorations::new(revision, provider_decorations(highlight_text(&text, &language_id)));
+            // A revision gap means the baseline cannot be mapped safely. Hide
+            // it until the already-queued provider resynchronization arrives.
+            *state = BufferDecorations::new(revision, Vec::new());
+            self.provider_resync_required.insert(document_id);
         }
         self.provider_refresh_due.insert(self.active.document_id, Instant::now() + Duration::from_millis(50));
     }
@@ -82,7 +89,6 @@ impl App {
 
         let revision = self.active.editor.revision();
         let frame = self.active.editor.frame();
-        let language_id = language_bundle(self.active.document.presentation_path()).language_id;
         let rows = self.viewport_rows.max(1);
         let margin = 3.min(rows.saturating_sub(1) / 2);
         let initial_top = self.views.active_window().top_line;
@@ -111,8 +117,7 @@ impl App {
             let visible = start..preview.byte_of_line(top_line.saturating_add(rows).saturating_add(1));
 
             if let Some(syntax) = self.decorations.get(&self.active.buffer_id).filter(|state| state.revision == revision) {
-                let (targets, replacement) = changed_syntax(&preview, &transaction, &language_id);
-                syntax.prepare_replaced_visible(&transaction, &targets, replacement, visible.clone());
+                syntax.prepare_mapped_visible(&transaction, visible.clone());
             }
             if let Some(semantic) = self.semantic_decorations.get(&self.active.buffer_id).filter(|state| state.revision == revision) {
                 semantic.prepare_mapped_visible(&transaction, visible);
@@ -121,67 +126,107 @@ impl App {
     }
 
     pub(super) fn schedule_provider_refreshes(&mut self, viewport_height: usize) {
+        self.sync_viewports_to_cursors(viewport_height);
+        self.schedule_provider_refreshes_for_current_viewports(viewport_height);
+    }
+
+    pub(super) fn sync_viewports_to_cursors(&mut self, viewport_height: usize) {
         let viewport_height = viewport_height.max(1);
-        let mut line_ranges: BTreeMap<BufferId, (usize, usize)> = BTreeMap::new();
+        if self.views.window_count() == 1 {
+            let window = self.views.active_window();
+            let (window_id, buffer_id, top_line) = (window.id, window.buffer_id, window.top_line);
+            let Some(cursor_line) = self.buffer(buffer_id).map(|buffer| buffer.editor.text().line_of_byte(buffer.editor.primary_cursor())) else {
+                return;
+            };
+            let margin = 3.min(viewport_height.saturating_sub(1) / 2);
+            let effective_top = viewport_top_with_margin(top_line, cursor_line, viewport_height, margin);
+            if effective_top != top_line
+                && let Some(window) = self.views.window_mut(window_id)
+            {
+                window.top_line = effective_top;
+            }
+            return;
+        }
+
         let mut windows = Vec::with_capacity(self.views.window_count());
         self.views.visit_windows(|window| windows.push((window.id, window.buffer_id, window.top_line)));
         for (window_id, buffer_id, top_line) in windows {
             let Some(buffer) = self.buffer(buffer_id) else {
                 continue;
             };
-            let cursor_line = buffer.editor.cursor_line_column().0;
+            let cursor_line = buffer.editor.text().line_of_byte(buffer.editor.primary_cursor());
             let margin = 3.min(viewport_height.saturating_sub(1) / 2);
             let effective_top = viewport_top_with_margin(top_line, cursor_line, viewport_height, margin);
-            if let Some(window) = self.views.window_mut(window_id) {
+            if effective_top != top_line
+                && let Some(window) = self.views.window_mut(window_id)
+            {
                 window.top_line = effective_top;
             }
-            let range = line_ranges.entry(buffer_id).or_insert((effective_top, effective_top + viewport_height));
-            range.0 = range.0.min(effective_top);
-            range.1 = range.1.max(effective_top + viewport_height);
         }
+    }
+
+    pub(super) fn schedule_provider_refreshes_for_current_viewports(&mut self, viewport_height: usize) {
+        let viewport_height = viewport_height.max(1);
+        if self.views.window_count() == 1 {
+            let window = self.views.active_window();
+            if let Some(refresh) = self.provider_refresh(window.buffer_id, window.top_line, window.top_line.saturating_add(viewport_height), viewport_height) {
+                self.submit_provider_refresh(refresh, Instant::now());
+            }
+            return;
+        }
+
+        let mut line_ranges: BTreeMap<BufferId, (usize, usize)> = BTreeMap::new();
+        self.views.visit_windows(|window| {
+            let range = line_ranges.entry(window.buffer_id).or_insert((window.top_line, window.top_line.saturating_add(viewport_height)));
+            range.0 = range.0.min(window.top_line);
+            range.1 = range.1.max(window.top_line.saturating_add(viewport_height));
+        });
         let refreshes = line_ranges
             .into_iter()
-            .filter_map(|(buffer_id, (top_line, bottom_line))| {
-                let buffer = self.buffer(buffer_id)?;
-                let full_syntax_is_current = buffer.class.policy().whole_document_syntax
-                    && self.decorations.get(&buffer_id).is_some_and(|state| state.revision == buffer.editor.revision());
-                let pending_refresh = self.provider_refresh_ranges.get(&buffer.document_id).filter(|ranges| !ranges.is_empty());
-                if full_syntax_is_current && pending_refresh.is_none() {
-                    return None;
-                }
-                let text_store = buffer.editor.text();
-                let (visible, near_viewport) = if full_syntax_is_current {
-                    let pending = pending_refresh?;
-                    let start = pending.first()?.start;
-                    let end = pending.last()?.end.max(start);
-                    (start..end, start..end)
-                } else {
-                    let visible_start = text_store.byte_of_line(top_line);
-                    let visible_end = text_store.byte_of_line(bottom_line).max(visible_start);
-                    let near_start = text_store.byte_of_line(top_line.saturating_sub(viewport_height));
-                    let near_end = text_store.byte_of_line(bottom_line.saturating_add(viewport_height)).max(visible_end);
-                    (visible_start..visible_end, near_start..near_end)
-                };
-                Some(ProviderRefresh {
-                    buffer_id,
-                    document_id: buffer.document_id,
-                    revision: buffer.editor.revision(),
-                    text: buffer.editor.frame().text,
-                    transactions: if self.provider_resync_required.contains(&buffer.document_id) {
-                        Vec::new()
-                    } else {
-                        self.provider_pending_transactions.get(&buffer.document_id).cloned().unwrap_or_default()
-                    },
-                    bundle: language_bundle(buffer.document.presentation_path()),
-                    visible,
-                    near_viewport,
-                })
-            })
+            .filter_map(|(buffer_id, (top_line, bottom_line))| self.provider_refresh(buffer_id, top_line, bottom_line, viewport_height))
             .collect::<Vec<_>>();
         let now = Instant::now();
         for refresh in refreshes {
             self.submit_provider_refresh(refresh, now);
         }
+    }
+
+    fn provider_refresh(&self, buffer_id: BufferId, top_line: usize, bottom_line: usize, viewport_height: usize) -> Option<ProviderRefresh> {
+        let buffer = self.buffer(buffer_id)?;
+        let full_syntax_is_current = buffer.class.policy().whole_document_syntax
+            && !self.provider_viewport_syntax.contains(&buffer.document_id)
+            && self.decorations.get(&buffer_id).is_some_and(|state| state.revision == buffer.editor.revision());
+        let pending_refresh = self.provider_refresh_ranges.get(&buffer.document_id).filter(|ranges| !ranges.is_empty());
+        if full_syntax_is_current && pending_refresh.is_none() {
+            return None;
+        }
+        let text_store = buffer.editor.text();
+        let (visible, near_viewport) = if full_syntax_is_current {
+            let pending = pending_refresh?;
+            let start = pending.first()?.start;
+            let end = pending.last()?.end.max(start);
+            (start..end, start..end)
+        } else {
+            let visible_start = text_store.byte_of_line(top_line);
+            let visible_end = text_store.byte_of_line(bottom_line).max(visible_start);
+            let near_start = text_store.byte_of_line(top_line.saturating_sub(viewport_height));
+            let near_end = text_store.byte_of_line(bottom_line.saturating_add(viewport_height)).max(visible_end);
+            (visible_start..visible_end, near_start..near_end)
+        };
+        Some(ProviderRefresh {
+            buffer_id,
+            document_id: buffer.document_id,
+            revision: buffer.editor.revision(),
+            text: buffer.editor.frame().text,
+            transactions: if self.provider_resync_required.contains(&buffer.document_id) {
+                Vec::new()
+            } else {
+                self.provider_pending_transactions.get(&buffer.document_id).cloned().unwrap_or_default()
+            },
+            bundle: language_bundle(buffer.document.presentation_path()),
+            visible,
+            near_viewport,
+        })
     }
 
     fn submit_provider_refresh(&mut self, refresh: ProviderRefresh, now: Instant) {
@@ -204,17 +249,15 @@ impl App {
         let mut changed = false;
         while let Some(result) = self.provider.try_result() {
             match result {
-                ProviderWorkerResult::Decorations { buffer_id, document_id, revision, spans, ranges } => {
+                ProviderWorkerResult::Decorations { buffer_id, document_id, revision, update, ranges } => {
                     let current_revision = self.buffer(buffer_id).map(|buffer| buffer.editor.revision());
                     if current_revision != Some(revision) {
                         continue;
                     }
-                    let spans = spans.into_iter().map(provider_decoration).collect::<Vec<_>>();
                     let state = self.decorations.entry(buffer_id).or_insert_with(|| BufferDecorations::new(revision, Vec::new()));
-                    if state.revision == revision {
-                        state.state.replace_ranges(&ranges, spans);
-                    } else {
-                        *state = BufferDecorations::new(revision, spans);
+                    match update {
+                        ProviderDecorationUpdate::Baseline(baseline) => *state = baseline,
+                        ProviderDecorationUpdate::Partial(spans) => state.apply_provider_result(revision, usize::MAX, &ranges, spans),
                     }
                     self.provider_refresh_ranges.entry(document_id).or_insert_with(|| Vec::with_capacity(4)).clear();
                     changed = true;
@@ -524,15 +567,7 @@ impl App {
     }
 }
 
-fn changed_syntax(text: &FrameText, transaction: &Transaction, language_id: &str) -> (Vec<Range<usize>>, Vec<DecorationSpan>) {
-    changed_syntax_ranges(
-        text,
-        transaction.edits().iter().filter_map(|edit| transaction.map_range(edit.range.clone(), Bias::Left, Bias::Right).ok()),
-        language_id,
-    )
-}
-
-fn changed_syntax_batch(text: &FrameText, transactions: &[Transaction], language_id: &str) -> (Vec<Range<usize>>, Vec<DecorationSpan>) {
+fn changed_syntax_targets(text: &FrameText, transactions: &[Transaction]) -> Vec<Range<usize>> {
     let changed = transactions.iter().enumerate().flat_map(|(index, transaction)| {
         transaction.edits().iter().filter_map(move |edit| {
             let range = transaction.map_range(edit.range.clone(), Bias::Left, Bias::Right).ok()?;
@@ -541,10 +576,6 @@ fn changed_syntax_batch(text: &FrameText, transactions: &[Transaction], language
             })
         })
     });
-    changed_syntax_ranges(text, changed, language_id)
-}
-
-fn changed_syntax_ranges(text: &FrameText, changed: impl IntoIterator<Item = Range<usize>>, language_id: &str) -> (Vec<Range<usize>>, Vec<DecorationSpan>) {
     let text_len = text.len();
     let mut targets = changed
         .into_iter()
@@ -560,19 +591,7 @@ fn changed_syntax_ranges(text: &FrameText, changed: impl IntoIterator<Item = Ran
         .collect::<Vec<_>>();
     targets.sort_by_key(|target| target.start);
     merge_ranges(&mut targets);
-    let replacement = targets
-        .iter()
-        .flat_map(|target| {
-            let slice = text.slice(target.clone());
-            let spans = provider_decorations(highlight_text(slice.as_ref(), language_id));
-            spans.into_iter().map(|mut span| {
-                span.range.start = span.range.start.saturating_add(target.start);
-                span.range.end = span.range.end.saturating_add(target.start);
-                span
-            })
-        })
-        .collect();
-    (targets, replacement)
+    targets
 }
 
 fn viewport_top_with_margin(top_line: usize, cursor_line: usize, viewport_height: usize, margin: usize) -> usize {

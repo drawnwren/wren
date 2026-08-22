@@ -14,6 +14,7 @@ wren-engine = { version = "0.1.0", path = "../../crates/wren-engine" }
 wren-client-state = { version = "0.1.0", path = "../../crates/wren-client-state", features = ["benchmarking"] }
 wren-session = { version = "0.1.0", path = "../../crates/wren-session" }
 wren-shmem = { version = "0.1.0", path = "../../crates/wren-shmem", features = ["benchmarking"] }
+wren-term = { version = "0.1.0", path = "../../crates/wren-term", features = ["benchmarking"] }
 wren-types = { version = "0.1.0", path = "../../crates/wren-types", features = ["benchmarking"] }
 wren-view = { version = "0.1.0", path = "../../crates/wren-view", features = ["benchmarking"] }
 

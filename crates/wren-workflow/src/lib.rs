@@ -349,7 +349,7 @@ impl FramedProcess {
         if !trusted {
             return Err(WorkflowError::UntrustedTask);
         }
-        let mut command = task_command(spec);
+        let mut command = background_protocol_command(spec);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn()?;
         let input = child.stdin.take().ok_or_else(|| io::Error::other(format!("{protocol} stdin pipe missing")))?;
@@ -406,6 +406,27 @@ impl FramedProcess {
         let _ = self.child.wait()?;
         Ok(())
     }
+}
+
+fn background_protocol_command(spec: &TaskSpec) -> Command {
+    // Language servers and debug adapters are throughput-oriented derived
+    // work. Lower the process (and therefore its descendants) independently of
+    // the spawning thread so server startup cannot preempt interactive frames.
+    for nice in [Path::new("/usr/bin/nice"), Path::new("/bin/nice")] {
+        if nice.is_file() {
+            let mut command = Command::new(nice);
+            command
+                .args(["-n", "10"])
+                .arg(&spec.program)
+                .args(spec.arguments.iter().map(AsRef::<str>::as_ref))
+                .env_clear()
+                .envs(spec.environment.iter().map(|(name, value)| (name.as_ref(), value.as_ref())));
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            return command;
+        }
+    }
+    task_command(spec)
 }
 
 impl Drop for FramedProcess {

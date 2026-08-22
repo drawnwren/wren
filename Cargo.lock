@@ -2696,6 +2696,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bf63baf9f5039dadc247375c29eb13706706cfde997d0330d05aa63a77d8820"
 
 [[package]]
+name = "thread-priority"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d2e834949be5111506bb252643498af1514f600d9e1dceedaa42afae155b67f"
+dependencies = [
+ "bitflags 2.13.1",
+ "cfg-if",
+ "libc",
+ "log",
+ "rustversion",
+ "windows",
+]
+
+[[package]]
 name = "thread_local"
 version = "1.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4103,6 +4117,7 @@ dependencies = [
  "wren-grammar",
  "wren-presenter",
  "wren-provider",
+ "wren-scheduling",
  "wren-term",
  "wren-text",
  "wren-tui",
@@ -4190,6 +4205,7 @@ version = "0.1.0"
 dependencies = [
  "objc2-foundation",
  "qos-threads",
+ "thread-priority",
 ]
 
 [[package]]
@@ -4250,6 +4266,7 @@ dependencies = [
  "wren-engine",
  "wren-session",
  "wren-shmem",
+ "wren-term",
  "wren-types",
  "wren-view",
 ]
@@ -4277,6 +4294,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "flate2",
+ "qos-threads",
  "rustix",
  "termina",
  "thiserror 2.0.20",
@@ -4325,6 +4343,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
  "toml",
  "vt100",

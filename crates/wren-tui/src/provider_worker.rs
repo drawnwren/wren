@@ -57,6 +57,57 @@ pub(super) struct LspOpenDocument {
 
 pub(super) type LspCompletion = Box<dyn FnOnce(&mut App) + Send>;
 
+type LspWork = Box<dyn FnOnce() -> LspCompletion + Send>;
+
+struct LspWorkerMessage {
+    work: LspWork,
+    result: mpsc::SyncSender<LspCompletion>,
+}
+
+pub(super) struct LspWorker {
+    sender: Option<mpsc::SyncSender<LspWorkerMessage>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl LspWorker {
+    pub(super) fn start() -> Result<Self> {
+        // App owns at most one in-flight LSP operation. Pre-spawning its broker
+        // keeps thread and process creation outside the physical-input poll;
+        // the due-time transition is only a bounded nonblocking submission.
+        let (sender, receiver) = mpsc::sync_channel::<LspWorkerMessage>(1);
+        let (ready, started) = mpsc::sync_channel(0);
+        let join = wren_scheduling::spawn_background("wren-lsp-broker", move || {
+            let _ = ready.send(());
+            while let Ok(message) = receiver.recv() {
+                let completion = (message.work)();
+                if message.result.send(completion).is_err() {
+                    return;
+                }
+            }
+        })
+        .context("spawn LSP broker")?;
+        started.recv().context("start LSP broker")?;
+        Ok(Self { sender: Some(sender), join: Some(join) })
+    }
+
+    pub(super) fn try_submit(&self, work: impl FnOnce() -> LspCompletion + Send + 'static) -> Result<mpsc::Receiver<LspCompletion>> {
+        let (result, receiver) = mpsc::sync_channel(1);
+        self.sender
+            .as_ref()
+            .ok_or_else(|| anyhow!("LSP broker stopped"))?
+            .try_send(LspWorkerMessage { work: Box::new(work), result })
+            .map_err(|error| anyhow!("LSP broker unavailable: {error}"))?;
+        Ok(receiver)
+    }
+}
+
+impl Drop for LspWorker {
+    fn drop(&mut self) {
+        self.sender.take();
+        join_worker_thread(&mut self.join);
+    }
+}
+
 pub(super) enum ProviderWorkerMessage {
     Refresh(Box<ProviderRefresh>),
     Complete(Box<ProviderCompletion>),
@@ -74,9 +125,14 @@ pub(super) struct ImmediateHighlight {
 }
 
 pub(super) enum ProviderWorkerResult {
-    Decorations { buffer_id: BufferId, document_id: DocumentId, revision: DocumentRevision, spans: Vec<HighlightSpan>, ranges: Vec<Range<usize>> },
+    Decorations { buffer_id: BufferId, document_id: DocumentId, revision: DocumentRevision, update: ProviderDecorationUpdate, ranges: Vec<Range<usize>> },
     Completion { document_id: DocumentId, session: CompletionSession },
     Failed { document_id: DocumentId, message: String },
+}
+
+pub(super) enum ProviderDecorationUpdate {
+    Baseline(BufferDecorations),
+    Partial(Vec<DecorationSpan>),
 }
 
 pub(super) struct ProviderWorker {
@@ -115,10 +171,16 @@ impl GitHunkWorker {
     }
 
     fn start_with_limits(limits: wren_scheduling::RuntimeLimits) -> Result<Self> {
-        let capacity = limits.provider_demand_documents.min(2).max(1);
+        let capacity = limits.provider_demand_documents.clamp(1, 2);
         let (sender, requests) = mpsc::sync_channel(capacity);
         let (results, receiver) = mpsc::sync_channel(capacity);
-        wren_scheduling::spawn_background("wren-git-hunks", move || git_hunk_loop(requests, results)).context("spawn Git hunk worker")?;
+        let (ready, started) = mpsc::sync_channel(0);
+        wren_scheduling::spawn_background("wren-git-hunks", move || {
+            let _ = ready.send(());
+            git_hunk_loop(requests, results);
+        })
+        .context("spawn Git hunk worker")?;
+        started.recv().context("start Git hunk worker")?;
         Ok(Self { sender, results: receiver })
     }
 
@@ -161,13 +223,16 @@ impl ProviderWorker {
         let (results, receiver) = mpsc::sync_channel(limits.task_slots.saturating_add(limits.provider_demand_documents).max(1));
         #[cfg(not(test))]
         let executable = env::current_exe().context("locate provider executable")?;
+        let (ready, started) = mpsc::sync_channel(0);
         let join = wren_scheduling::spawn_background("wren-provider-supervisor", move || {
+            let _ = ready.send(());
             #[cfg(test)]
             provider_actor_loop(requests, immediate_requests, results, limits.provider_demand_documents);
             #[cfg(not(test))]
             provider_process_loop(executable, requests, immediate_requests, results, limits.provider_demand_documents);
         })
         .context("spawn provider supervisor")?;
+        started.recv().context("start provider supervisor")?;
         Ok(Self { sender: Some(sender), immediate_sender: Some(immediate_sender), results: receiver, join: Some(join) })
     }
 
@@ -230,19 +295,18 @@ fn provider_process_loop(
     results: mpsc::SyncSender<ProviderWorkerResult>,
     demand_capacity: usize,
 ) {
-    let supervisor = ProviderSupervisor::spawn_with_args(&executable, ["--internal-provider-host"]);
-    let mut supervisor = match supervisor {
-        Ok(supervisor) => supervisor,
-        Err(error) => {
-            let message = error.to_string();
-            return provider_loop_with_demand_capacity(requests, immediate_requests, results, demand_capacity, move |_| Err(provider_error(&message)));
+    let mut supervisor = None;
+    provider_loop_with_demand_capacity(requests, immediate_requests, results, demand_capacity, move |request| {
+        if supervisor.is_none() {
+            let mut process = ProviderSupervisor::spawn_with_args(&executable, ["--internal-provider-host"])?;
+            process.request(&ProviderRequest::Hello { protocol: 1 })?;
+            supervisor = Some(process);
         }
-    };
-    if let Err(error) = supervisor.request(&ProviderRequest::Hello { protocol: 1 }) {
-        let message = error.to_string();
-        return provider_loop_with_demand_capacity(requests, immediate_requests, results, demand_capacity, move |_| Err(provider_error(&message)));
-    }
-    provider_loop_with_demand_capacity(requests, immediate_requests, results, demand_capacity, |request| supervisor.request(request));
+        match &mut supervisor {
+            Some(supervisor) => supervisor.request(request),
+            None => Err(provider_error("provider process was not installed after startup")),
+        }
+    });
 }
 
 #[cfg(test)]
@@ -436,6 +500,7 @@ fn refresh_provider(
 ) -> ProviderWorkerResult {
     let document_id = refresh.document_id;
     let revision = refresh.revision;
+    let document_len = refresh.text.len();
     let outcome = ensure_provider_document(document_id, revision, refresh.text, refresh.bundle, &refresh.transactions, uploaded, request).and_then(|()| {
         request(&ProviderRequest::Demand {
             document_id,
@@ -451,11 +516,18 @@ fn refresh_provider(
                         if document_revision == revision
                 ) =>
         {
+            let spans = provider_decorations(highlight.spans);
+            let full_document =
+                highlight.requested_ranges.len() == 1 && highlight.requested_ranges[0].start == 0 && highlight.requested_ranges[0].end >= document_len;
             Ok(ProviderWorkerResult::Decorations {
                 buffer_id: refresh.buffer_id,
                 document_id,
                 revision,
-                spans: highlight.spans,
+                update: if full_document {
+                    ProviderDecorationUpdate::Baseline(BufferDecorations::new(revision, spans))
+                } else {
+                    ProviderDecorationUpdate::Partial(spans)
+                },
                 ranges: highlight.requested_ranges,
             })
         }

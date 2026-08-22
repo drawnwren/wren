@@ -95,7 +95,7 @@ impl RecordStore {
         let mut records = Vec::new();
         let mut payload = Vec::new();
         let records = self.encode_many(&mut records, &mut payload, values)?;
-        writer.write_all(&records).map_err(|error| self.error(error))
+        writer.write_all(records).map_err(|error| self.error(error))
     }
 
     fn encode_many<'a, T: Serialize>(&self, records: &'a mut Vec<u8>, payload: &mut Vec<u8>, values: &[T]) -> Result<&'a [u8], DurableRecordError> {

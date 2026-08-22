@@ -93,7 +93,29 @@ fn submit_prompt(app: &mut App) {
 
 fn status_text(app: &App) -> String {
     let status = app.status_overlay();
-    status.left.into_iter().chain(status.right).map(|segment| segment.text).collect()
+    status.left.iter().chain(&status.right).map(|segment| segment.text.as_ref()).collect()
+}
+
+#[test]
+fn status_and_search_rows_reuse_bounded_hot_path_entries() {
+    let mut app = app_with_text("alpha beta\n");
+    let first_status = app.status_overlay();
+    assert!(Arc::ptr_eq(&first_status, &app.status_overlay()));
+    app.test_key(terminal_character('l'));
+    let moved_status = app.status_overlay();
+    assert!(!Arc::ptr_eq(&first_status, &moved_status));
+    app.test_key(terminal_character('h'));
+    assert!(Arc::ptr_eq(&first_status, &app.status_overlay()));
+
+    app.active.editor.search("alpha", SearchDirection::Forward).expect("search");
+    app.search_highlight = true;
+    let first_search = search_decorations(&app, &app.active, 0..10);
+    assert!(Arc::ptr_eq(&first_search, &search_decorations(&app, &app.active, 0..10)));
+    app.active.editor.set_cursor(1);
+    let moved_search = search_decorations(&app, &app.active, 0..10);
+    assert!(!Arc::ptr_eq(&first_search, &moved_search));
+    app.active.editor.set_cursor(0);
+    assert!(Arc::ptr_eq(&first_search, &search_decorations(&app, &app.active, 0..10)));
 }
 
 #[cfg(unix)]
@@ -1759,6 +1781,24 @@ fn prepared_replacement_state_is_reused_by_the_first_real_edit() {
     assert!(Arc::ptr_eq(&prepared, &actual));
     assert_eq!(actual[0].range, 0..1);
     assert_eq!(actual[1].range, 11..14);
+}
+
+#[test]
+fn full_document_provider_result_rebases_instead_of_becoming_per_edit_overrides() {
+    let revision = DocumentRevision::new(1);
+    let mut decorations = BufferDecorations::new(revision, vec![DecorationSpan::new(10..13, CellStyle::default(), 1)]);
+    let insert = Transaction::new(revision, vec![Edit::new(0..0, "x")]).expect("insert");
+    let revision = revision.next().expect("next revision");
+    decorations.map_through(&insert, revision);
+    let exact = vec![DecorationSpan::new(1..4, CellStyle::default(), 2), DecorationSpan::new(11..14, CellStyle::default(), 2)];
+
+    let covered = 0..32;
+    decorations.apply_provider_result(revision, 32, std::slice::from_ref(&covered), exact.clone());
+
+    assert_eq!(decorations.spans, exact);
+    assert!(decorations.state.transforms.is_empty());
+    assert!(decorations.state.overrides.is_empty());
+    assert!(decorations.state.invalidated.is_empty());
 }
 
 #[test]

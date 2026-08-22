@@ -10,9 +10,20 @@ the presenter, and Termina serialization. The fixed production workload is a
 baseline is fully presented before its physical-input clock begins, and setup
 versus measured presentations are disclosed independently.
 
+Cursor-to-viewport synchronization remains inside the foreground frame clock.
+Provider demand is submitted in the same event-loop turn immediately after
+that frame is published, and its duration is reported separately as
+`post_publication_provider_scheduling`; it is not deferred to an idle timer.
+Language-server process startup is still submitted when the buffer opens and
+integrated immediately after foreground publication.
+
 The semantic layer in this deterministic local workload is synthesized from
 retained syntax spans and reported as `synthetic_semantic_spans`; it exercises
 the same composition and rendering path without claiming a live LSP response.
+The same production probe also installs a deterministic protocol-complete LSP
+host, starts it when the buffer opens, and hard-gates both process start and
+completed initialization/`didOpen` below one second. This keeps input-latency
+work from passing by deferring language-server startup.
 
 Both the component and full-App desired-frame paths retain the architecture's
 77,654ns p99 target and 100,000ns worst-observed maximum. The harness reports
@@ -20,14 +31,19 @@ and gates them separately; a passing component result cannot be cited as an
 achieved product-frame result. The large-file probe additionally has hard
 maximum gates of 500ms for open, 5ms for first desired-frame construction, and
 600ms from open through the first completed terminal write. Task yield gates
-below 62,258ns p99 and 63,969ns maximum. Termina serialization through the
-fully-written presenter epoch gates below 103,626ns p99, requires one
-completion per physical-input sample, and permits no dropped frames.
+below 62,258ns p99 and 63,969ns maximum. Termina serialization followed by a
+successful write into an OS Unix-socket buffer gates below 103,626ns p99,
+requires one completion per physical-input sample, and permits no dropped
+frames. This software boundary excludes terminal-emulator parsing and display;
+only the physical rig may claim key-to-photon latency.
 
 `wren-startup` records speculative, correct, and interactive timestamps for A,
-B1, B2, C, and D. A loads an actual persistent `PublishedViewport` and validates
-it through the daemon-style shared-memory head table. B1 uses a known deep byte
-range and page-cache-hot `pread`. Scenario A gates below 2,788,576ns p99 and B1
+B1, B2, C, and D. Interactive is recorded only after the correct grid has been
+serialized by Termina, accepted by an OS Unix-socket write, and control has
+returned to the input-ready harness. It explicitly excludes terminal-emulator
+parsing and display. A loads an actual persistent `PublishedViewport` and
+validates it through the daemon-style shared-memory head table. B1 uses a known
+deep byte range and page-cache-hot `pread`. Scenario A gates below 2,788,576ns p99 and B1
 below 347,119ns p99. B3 is emitted only when a caller supplies a mounted
 network/FUSE file; the harness does not mislabel a local path. B2/D disclose
 that portable user-space code does not control kernel cache eviction; the
@@ -39,13 +55,15 @@ affinity. Macro-replayed keys are excluded by construction.
 `wren-tiling-performance` measures the complete empty-startup animation through
 the production `App`: exact Penrose construction/vector composition, Presenter
 publication/diffing, high-resolution quad rasterization, zlib/Kitty graphics
-encoding, and completed Termina byte serialization. The isolated child
-identifies as Ghostty so the full graphics path is measured. Its fixed
-workloads are warm animation at 120×40 and 240×80, cold construction at
+encoding, completed Termina byte serialization, and OS write acceptance. The
+isolated child sets and reports `TERM_PROGRAM=ghostty`; the harness rejects any
+other identity and separately verifies that the Kitty graphics protocol was
+used. Its fixed workloads are warm animation at 120×40 and 240×80, cold construction at
 120×40, and alternating 120×40/160×50 resizes.
 Desired-frame, diff, terminal-write, and complete-path p99 values each have hard
 gates at the floor of 90% of their pre-optimization baselines. The complete path
-also gates its worst observed sample. Its full-path limits are respectively
+also gates its exact worst observed sample retained outside the quantized HDR
+histogram. Its full-path limits are respectively
 19,021,823ns, 170,930,994ns, 15,998,975ns, and 76,795,083ns; a faster component
 cannot hide a regression in another stage or in the aggregate. Every published
 sample must be fully written with no dropped frames.

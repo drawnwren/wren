@@ -192,17 +192,24 @@ pub fn emit_report(report: &Value, output: Option<&Path>) -> Result<()> {
 }
 
 pub fn isolated_child_report<T: DeserializeOwned>(flag: &str, iterations: u64, description: &str) -> Result<T> {
+    isolated_child_report_with_env(flag, iterations, description, &[])
+}
+
+pub fn isolated_child_report_with_env<T: DeserializeOwned>(flag: &str, iterations: u64, description: &str, environment: &[(&str, &str)]) -> Result<T> {
     let isolated = tempfile::tempdir().with_context(|| format!("create isolated {description} home"))?;
-    let output = Command::new(env::current_exe().with_context(|| format!("locate {description} executable"))?)
+    let mut command = Command::new(env::current_exe().with_context(|| format!("locate {description} executable"))?);
+    command
         .arg(flag)
         .arg(iterations.to_string())
         .current_dir(isolated.path())
         .env("HOME", isolated.path())
         .env("XDG_STATE_HOME", isolated.path().join("state"))
         .env("XDG_DATA_HOME", isolated.path().join("data"))
-        .env("XDG_CONFIG_HOME", isolated.path().join("config"))
-        .output()
-        .with_context(|| format!("run isolated {description}"))?;
+        .env("XDG_CONFIG_HOME", isolated.path().join("config"));
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    let output = command.output().with_context(|| format!("run isolated {description}"))?;
     anyhow::ensure!(output.status.success(), "{description} failed: {}", String::from_utf8_lossy(&output.stderr));
     serde_json::from_slice(&output.stdout).with_context(|| format!("decode {description} report"))
 }

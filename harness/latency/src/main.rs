@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, Cursor, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -21,7 +21,7 @@ use wren_engine::Editor;
 use wren_grammar::KeyEvent;
 use wren_presenter::{PresentationObserver, Presenter, PresenterStats};
 use wren_provider::{CompletionCandidate, CompletionSession};
-use wren_term::{TerminaBackend, TerminalBackend, TerminalError};
+use wren_term::{KernelTerminalWriter, TerminaBackend, TerminalBackend, TerminalError};
 use wren_text::{DefaultText, TextStore};
 use wren_tui::ProductionLatencyReport;
 use wren_types::{BufferId, CommandTask, CommandTaskId, DocumentId, Effects};
@@ -32,6 +32,7 @@ const REALTIME_MAX_GATE_NANOS: u64 = 100_000;
 const LARGE_FILE_OPEN_MAX_GATE_NANOS: u64 = 500_000_000;
 const LARGE_FILE_FIRST_FRAME_MAX_GATE_NANOS: u64 = 5_000_000;
 const LARGE_FILE_OPEN_TO_TERMINAL_MAX_GATE_NANOS: u64 = 600_000_000;
+const LSP_START_MAX_GATE_NANOS: u64 = 1_000_000_000;
 const TASK_YIELD_P99_GATE_NANOS: u64 = ten_percent_cut(69_176);
 const TASK_YIELD_MAX_GATE_NANOS: u64 = ten_percent_cut(71_077);
 const TERMINAL_WRITE_P99_GATE_NANOS: u64 = ten_percent_cut(115_141);
@@ -50,9 +51,51 @@ fn run_production_probe_child(arguments: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn read_lsp_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut content_length = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some(value) = line.trim_end_matches(['\r', '\n']).strip_prefix("Content-Length:") {
+            content_length = Some(value.trim().parse::<usize>().context("invalid benchmark LSP content length")?);
+        }
+    }
+    let length = content_length.context("benchmark LSP message omitted Content-Length")?;
+    anyhow::ensure!(length <= 16 * 1024 * 1024, "benchmark LSP message exceeded frame limit");
+    let mut body = vec![0_u8; length];
+    reader.read_exact(&mut body)?;
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+fn write_lsp_message(writer: &mut impl Write, message: &Value) -> Result<()> {
+    let body = serde_json::to_vec(message)?;
+    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+    writer.write_all(&body)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn run_internal_lsp_host() -> Result<()> {
+    let mut reader = BufReader::new(io::stdin().lock());
+    let mut writer = BufWriter::new(io::stdout().lock());
+    while let Some(message) = read_lsp_message(&mut reader)? {
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let result = if message.get("method").and_then(Value::as_str) == Some("initialize") { json!({"capabilities": {}}) } else { Value::Null };
+        write_lsp_message(&mut writer, &json!({"jsonrpc": "2.0", "id": id, "result": result}))?;
+    }
+    Ok(())
+}
+
 fn production_probe(iterations: u64) -> Result<ProductionLatencyReport> {
     let report: ProductionLatencyReport = isolated_child_report("--production-probe-child", iterations, "full-production latency probe")?;
-    anyhow::ensure!(report.schema == 2, "unsupported production probe schema");
+    anyhow::ensure!(report.schema == 4, "unsupported production probe schema");
     anyhow::ensure!(!report.samples.is_empty(), "production probe returned no samples");
     Ok(report)
 }
@@ -114,25 +157,8 @@ fn key_to_photon_report_from_path(path: Option<PathBuf>) -> (Value, bool) {
     }
 }
 
-#[derive(Default)]
-struct CountingWriter {
-    bytes: u64,
-}
-
-impl Write for CountingWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        std::hint::black_box(buffer);
-        self.bytes = self.bytes.saturating_add(u64::try_from(buffer.len()).unwrap_or(u64::MAX));
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 struct MeasuringBackend {
-    terminal: TerminaBackend<CountingWriter>,
+    terminal: TerminaBackend<KernelTerminalWriter>,
     stats: Arc<BackendStats>,
 }
 
@@ -143,8 +169,9 @@ struct BackendStats {
 }
 
 impl MeasuringBackend {
-    fn new(stats: Arc<BackendStats>) -> Self {
-        Self { terminal: TerminaBackend::new(CountingWriter::default()), stats }
+    fn new(stats: Arc<BackendStats>) -> Result<Self> {
+        let (writer, _probe) = KernelTerminalWriter::open()?;
+        Ok(Self { terminal: TerminaBackend::new(writer), stats })
     }
 }
 
@@ -359,6 +386,7 @@ struct ProductionMetrics {
     report: ProductionLatencyReport,
     input: SampleSeries,
     app_poll: SampleSeries,
+    viewport_sync: SampleSeries,
     provider_schedule: SampleSeries,
     frame: SampleSeries,
     desired: SampleSeries,
@@ -370,6 +398,7 @@ fn production_metrics(iterations: u64) -> Result<ProductionMetrics> {
     let report = production_probe(iterations)?;
     let mut input = SampleSeries::new()?;
     let mut app_poll = SampleSeries::new()?;
+    let mut viewport_sync = SampleSeries::new()?;
     let mut provider_schedule = SampleSeries::new()?;
     let mut frame = SampleSeries::new()?;
     let mut desired = SampleSeries::new()?;
@@ -378,13 +407,14 @@ fn production_metrics(iterations: u64) -> Result<ProductionMetrics> {
     for sample in &report.samples {
         input.record(sample.input_nanos)?;
         app_poll.record(sample.app_poll_nanos)?;
+        viewport_sync.record(sample.viewport_sync_nanos)?;
         provider_schedule.record(sample.provider_schedule_nanos)?;
         frame.record(sample.desired_frame_nanos)?;
         desired.record(sample.input_to_desired_frame_nanos)?;
         terminal.record(sample.input_to_terminal_write_nanos)?;
         cases.entry(sample.scenario.clone()).or_insert(SampleSeries::new()?).record(sample.input_to_desired_frame_nanos)?;
     }
-    Ok(ProductionMetrics { report, input, app_poll, provider_schedule, frame, desired, terminal, cases })
+    Ok(ProductionMetrics { report, input, app_poll, viewport_sync, provider_schedule, frame, desired, terminal, cases })
 }
 
 fn realtime_metrics(iterations: u64) -> Result<RealtimeMetrics> {
@@ -396,7 +426,7 @@ fn realtime_metrics(iterations: u64) -> Result<RealtimeMetrics> {
         observer_latency.completed(epoch);
         let _ = presented_sender.send(epoch);
     });
-    let presenter = Presenter::start_observed(MeasuringBackend::new(Arc::clone(&backend)), Some(observer))?;
+    let presenter = Presenter::start_observed(MeasuringBackend::new(Arc::clone(&backend))?, Some(observer))?;
 
     let mut commit = SampleSeries::new()?;
     let mut frame_snapshot = SampleSeries::new()?;
@@ -448,6 +478,8 @@ struct GateResults {
     large_file_open: bool,
     large_file_first_frame: bool,
     large_file_open_to_terminal: bool,
+    lsp_start: bool,
+    lsp_ready: bool,
     production_desired: LatencyGate,
     production_cases: LatencyGate,
     production_terminal_write: bool,
@@ -490,6 +522,8 @@ impl GateResults {
             large_file_open: production.report.open_nanos < LARGE_FILE_OPEN_MAX_GATE_NANOS,
             large_file_first_frame: production.report.first_desired_frame_nanos < LARGE_FILE_FIRST_FRAME_MAX_GATE_NANOS,
             large_file_open_to_terminal: production.report.open_to_first_terminal_write_nanos < LARGE_FILE_OPEN_TO_TERMINAL_MAX_GATE_NANOS,
+            lsp_start: production.report.lsp_start_nanos < LSP_START_MAX_GATE_NANOS,
+            lsp_ready: production.report.lsp_ready_nanos < LSP_START_MAX_GATE_NANOS,
             production_desired: LatencyGate::measure(&production.desired, REALTIME_AGGREGATE_P99_GATE_NANOS, REALTIME_MAX_GATE_NANOS.saturating_add(1)),
             production_cases: case_gates(&production.cases, |case| production_case_p99_gate(case)),
             production_terminal_write,
@@ -515,6 +549,8 @@ impl GateResults {
         self.large_file_open
             && self.large_file_first_frame
             && self.large_file_open_to_terminal
+            && self.lsp_start
+            && self.lsp_ready
             && self.full_production_desired_frame()
             && self.realtime()
             && self.task_yield.passed()
@@ -528,6 +564,8 @@ impl GateResults {
             (self.large_file_open, "14,000-line Rust file open exceeded its 500 millisecond maximum gate"),
             (self.large_file_first_frame, "14,000-line Rust first desired frame exceeded its 5 millisecond maximum gate"),
             (self.large_file_open_to_terminal, "14,000-line Rust open-to-terminal-write exceeded its 600 millisecond maximum gate"),
+            (self.lsp_start, "automatic language-server process start exceeded its 1 second maximum gate"),
+            (self.lsp_ready, "automatic language-server initialization exceeded its 1 second maximum gate"),
             (self.full_production_desired_frame(), "full TUI App desired-frame latency exceeded its p99 or 100 microsecond maximum gate"),
             (self.aggregate_realtime.p99 && self.realtime_cases.p99, "RealtimeCommand p99 exceeded its additionally tightened gate"),
             (self.aggregate_realtime.maximum && self.realtime_cases.maximum, "desired-frame worst observed latency exceeded 100 microseconds"),
@@ -627,6 +665,16 @@ fn production_workload_report(production: &ProductionMetrics, gates: &GateResult
             "observed_nanos": production.report.open_to_first_terminal_write_nanos,
             "passed": gates.large_file_open_to_terminal,
         },
+        "language_server_startup": {
+            "coverage": "automatic_app_schedule_process_spawn_initialize_and_did_open",
+            "hard_gate": true,
+            "maximum_gate_nanos": LSP_START_MAX_GATE_NANOS,
+            "process_started_nanos": production.report.lsp_start_nanos,
+            "ready_nanos": production.report.lsp_ready_nanos,
+            "process_started_passed": gates.lsp_start,
+            "ready_passed": gates.lsp_ready,
+            "passed": gates.lsp_start && gates.lsp_ready,
+        },
     })
 }
 
@@ -669,7 +717,8 @@ fn production_frame_report(production: &ProductionMetrics, gates: &GateResults) 
         "stage_distributions": {
             "input_dispatch": distribution(&production.input),
             "app_background_poll": distribution(&production.app_poll),
-            "provider_scheduling": distribution(&production.provider_schedule),
+            "viewport_synchronization": distribution(&production.viewport_sync),
+            "post_publication_provider_scheduling": distribution(&production.provider_schedule),
             "desired_frame_construction": distribution(&production.frame),
         },
         "workload": production_workload_report(production, gates),
@@ -679,7 +728,7 @@ fn production_frame_report(production: &ProductionMetrics, gates: &GateResults) 
 fn report(inputs: ReportInputs<'_>) -> Value {
     let ReportInputs { arguments, pinned, production, realtime, task_yields, task_cancellations, hardware_key_to_photon, gates } = inputs;
     json!({
-        "schema": 4,
+        "schema": 5,
         "unit": "nanoseconds",
         "iterations": arguments.iterations,
         "cpu_requested": arguments.cpu,
@@ -707,13 +756,15 @@ fn report(inputs: ReportInputs<'_>) -> Value {
         },
         "task_command_cancellation_latency": distribution(task_cancellations),
         "component_input_to_terminal_write_completed": {
+            "boundary": "termina serialization plus successful OS Unix-socket write; excludes terminal-emulator parsing and display",
             "hard_gate": true,
             "p99_gate_nanos": TERMINAL_WRITE_P99_GATE_NANOS,
             "passed": gates.terminal_write,
             "distribution": distribution(&realtime.terminal),
         },
         "input_to_terminal_write_completed": {
-            "coverage": "full_tui_app_and_termina",
+            "coverage": "full_tui_app_termina_and_os_write",
+            "boundary": production.report.terminal_write_boundary,
             "hard_gate": true,
             "p99_gate_nanos": TERMINAL_WRITE_P99_GATE_NANOS,
             "passed": gates.production_terminal_write,
@@ -740,7 +791,7 @@ fn report(inputs: ReportInputs<'_>) -> Value {
         "runner_contract": {
             "bare_metal_declared": bare_metal_declared(),
             "fixed_workloads": true,
-            "render_path": "full_tui_app_dotfile_profile_plus_component_breakdown",
+            "render_path": "full_tui_app_dotfile_profile_termina_and_os_write_plus_component_breakdown",
             "full_production_desired_frame_covered": true,
             "gate_authoritative": arguments.gate,
         },
@@ -753,9 +804,16 @@ fn main() -> Result<()> {
         wren_provider::serve(io::stdin().lock(), io::stdout().lock())?;
         return Ok(());
     }
+    if process_arguments.first().map(String::as_str) == Some("--internal-lsp-host") {
+        return run_internal_lsp_host();
+    }
     if process_arguments.first().map(String::as_str) == Some("--production-probe-child") {
         return run_production_probe_child(&process_arguments[1..]);
     }
+    // Component probes model the same latency-sensitive UI ownership thread
+    // as the production App child and therefore use the identical scheduling
+    // class. Background task/provider lanes install their own lower class.
+    wren_scheduling::mark_interactive();
     let arguments = Arguments::parse(10_000)?;
     let pinned = pin_requested_cpu(arguments.cpu);
     validate_gate_environment(&arguments, pinned)?;

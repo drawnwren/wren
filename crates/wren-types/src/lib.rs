@@ -353,7 +353,6 @@ impl RealtimeEditBatch {
         Self { edits }
     }
 
-    #[must_use]
     pub fn into_transaction(self, base_revision: DocumentRevision) -> Result<Transaction, TransactionError> {
         Transaction::from_realtime(base_revision, self)
     }
@@ -436,7 +435,6 @@ impl Transaction {
         Ok(transaction)
     }
 
-    #[must_use]
     pub fn from_realtime(base_revision: DocumentRevision, edits: RealtimeEditBatch) -> Result<Self, TransactionError> {
         Self::with_edits(base_revision, edits.edits)
     }

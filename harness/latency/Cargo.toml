@@ -17,7 +17,8 @@ wren-engine = { version = "0.1.0", path = "../../crates/wren-engine" }
 wren-grammar = { version = "0.1.0", path = "../../crates/wren-grammar" }
 wren-presenter = { version = "0.1.0", path = "../../crates/wren-presenter", features = ["benchmarking"] }
 wren-provider = { version = "0.1.0", path = "../../crates/wren-provider" }
-wren-term = { version = "0.1.0", path = "../../crates/wren-term" }
+wren-scheduling = { version = "0.1.0", path = "../../crates/wren-scheduling" }
+wren-term = { version = "0.1.0", path = "../../crates/wren-term", features = ["benchmarking"] }
 wren-text = { version = "0.1.0", path = "../../crates/wren-text" }
 wren-tui = { version = "0.1.0", path = "../../crates/wren-tui", features = ["benchmarking"] }
 wren-types = { version = "0.1.0", path = "../../crates/wren-types" }

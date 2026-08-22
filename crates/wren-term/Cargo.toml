@@ -4,9 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+benchmarking = []
+
 [dependencies]
 base64.workspace = true
 flate2.workspace = true
+qos-threads.workspace = true
 rustix.workspace = true
 termina.workspace = true
 thiserror.workspace = true

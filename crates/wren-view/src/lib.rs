@@ -1521,14 +1521,29 @@ impl ViewportLayout {
         let content_height = self.editor_content_height(status, prompt);
         let gutter = self.editor_gutter(self.width);
         let cursor_byte = frame.cursor_byte.min(frame.text.len());
-        let viewport_start = frame.text.byte_of_line(self.top_line);
-        let (column, row) = frame_cursor_visual_position(
-            &frame.text,
-            viewport_start..cursor_byte.max(viewport_start),
-            self.width.saturating_sub(gutter).max(1),
-            content_height,
-            self.tab_width,
-        );
+        let content_width = self.width.saturating_sub(gutter).max(1);
+        // The retained render already maps every screen row to its logical
+        // line. Anchor the cursor to that exact viewport map and scan only the
+        // cursor's line, rather than replaying every byte from the viewport
+        // start on each motion. Besides bounding work, this keeps cursor and
+        // viewport coordinates sourced from the same rendered state.
+        let retained_position = self.cached_editor_render.as_ref().and_then(|cached| {
+            let cursor_line = frame.text.line_of_byte(cursor_byte);
+            let screen_row = cached.content_row_lines.iter().position(|line| *line == Some(cursor_line))?;
+            let line_start = frame.text.byte_of_line(cursor_line);
+            let (column, wrapped_rows) = frame_cursor_visual_position(
+                &frame.text,
+                line_start..cursor_byte.max(line_start),
+                content_width,
+                content_height.saturating_sub(screen_row).max(1),
+                self.tab_width,
+            );
+            Some((column, screen_row.saturating_add(wrapped_rows).min(content_height.saturating_sub(1))))
+        });
+        let (column, row) = retained_position.unwrap_or_else(|| {
+            let viewport_start = frame.text.byte_of_line(self.top_line);
+            frame_cursor_visual_position(&frame.text, viewport_start..cursor_byte.max(viewport_start), content_width, content_height, self.tab_width)
+        });
         let mut cursor = (column, row);
         cursor.0 = cursor.0.saturating_add(gutter);
         if let Some(label) = prompt {
@@ -1567,27 +1582,29 @@ impl ViewportLayout {
     ) -> DesiredGrid {
         let content_height = self.editor_content_height(status, prompt);
         let tab = model.active_tab();
+        if let SplitTree::Window(window) = &tab.root {
+            let window_id = window.id;
+            let rectangle = Rect { column: 0, row: 0, width: self.workspace_width(), height: content_height };
+            self.pane_layouts.retain(|visible, _| *visible == window_id);
+            if let Some(source) = workspace_window_source(window, frames, decorations, line_decorations) {
+                let grid = self.render_workspace_pane(window_id, rectangle, window.top_line, source.frame, source.decorations, source.line_decorations);
+                let mut rows = grid.rows;
+                let mut cursor = grid.cursor;
+                if let Some((mut row, prompt_cursor)) = self.editor_footer(status, prompt) {
+                    ensure_row_backgrounds(std::slice::from_mut(&mut row));
+                    apply_theme_to_rows(std::slice::from_mut(&mut row), self.theme);
+                    rows.push(self.cached_rows.last().filter(|cached| cached.as_ref() == &row).cloned().unwrap_or_else(|| Arc::new(row)));
+                    if let Some(prompt_cursor) = prompt_cursor {
+                        cursor = prompt_cursor;
+                    }
+                }
+                return self.finish_shared_rows(rows, cursor);
+            }
+        }
+
         let mut panes = Vec::new();
         split_rectangles(&tab.root, Rect { column: 0, row: 0, width: self.workspace_width(), height: content_height }, &mut panes);
         self.pane_layouts.retain(|window_id, _| panes.iter().any(|(visible, _)| visible == window_id));
-        if let [(window_id, rectangle)] = panes.as_slice()
-            && *rectangle == (Rect { column: 0, row: 0, width: self.workspace_width(), height: content_height })
-            && let Some(source) = workspace_pane_source(model, frames, decorations, line_decorations, *window_id)
-        {
-            let grid = self.render_workspace_pane(*window_id, *rectangle, source.window.top_line, source.frame, source.decorations, source.line_decorations);
-            let mut rows = grid.rows;
-            let mut cursor = grid.cursor;
-            if let Some((mut row, prompt_cursor)) = self.editor_footer(status, prompt) {
-                ensure_row_backgrounds(std::slice::from_mut(&mut row));
-                apply_theme_to_rows(std::slice::from_mut(&mut row), self.theme);
-                rows.push(self.cached_rows.last().filter(|cached| cached.as_ref() == &row).cloned().unwrap_or_else(|| Arc::new(row)));
-                if let Some(prompt_cursor) = prompt_cursor {
-                    cursor = prompt_cursor;
-                }
-            }
-            return self.finish_shared_rows(rows, cursor);
-        }
-
         let mut rows = vec![CellRow::default(); self.height];
         let mut cursor = (0, 0);
         for &(window_id, rectangle) in &panes {
@@ -1813,6 +1830,7 @@ impl ViewportLayout {
                     &picker.preview_decorations,
                     style,
                     self.tab_width,
+                    self.theme,
                 );
             }
         }
@@ -1964,7 +1982,7 @@ impl ViewportLayout {
         draw_popup_frame(&mut rows, Rect { column, row, width, height }, base_style, border_style, &popup.title);
         for (offset, line) in lines.iter().skip(scroll).take(visible_lines).enumerate() {
             paint_text(&mut rows[row + 1 + offset], column + 1, inner_width, &line.text, base_style);
-            paint_decorated_popup_text(&mut rows[row + 1 + offset], column + 1, line, &popup.decorations, base_style, self.tab_width);
+            paint_decorated_popup_text(&mut rows[row + 1 + offset], column + 1, line, &popup.decorations, base_style, self.tab_width, self.theme);
         }
         let cursor = popup_cursor.map_or(cursor, |(cursor_row, cursor_column)| {
             (column.saturating_add(1).saturating_add(cursor_column), row.saturating_add(1).saturating_add(cursor_row - scroll))
@@ -2134,7 +2152,7 @@ impl ViewportLayout {
             apply_theme_to_rows(std::slice::from_mut(&mut row), self.theme);
             let row = Arc::new(row);
             self.cached_status_rows.push((status.clone(), Arc::clone(&row)));
-            const STATUS_ROW_CACHE_CAPACITY: usize = 8;
+            const STATUS_ROW_CACHE_CAPACITY: usize = 16;
             if self.cached_status_rows.len() > STATUS_ROW_CACHE_CAPACITY {
                 self.cached_status_rows.remove(0);
             }
@@ -2235,6 +2253,15 @@ fn workspace_pane_source<'a>(
     window_id: WindowId,
 ) -> Option<WorkspacePaneSource<'a>> {
     let window = find_window(&model.active_tab().root, window_id)?;
+    workspace_window_source(window, frames, decorations, line_decorations)
+}
+
+fn workspace_window_source<'a>(
+    window: &'a WindowView,
+    frames: &'a [(BufferId, EngineFrame)],
+    decorations: &'a [(BufferId, SharedDecorations)],
+    line_decorations: &'a [(BufferId, Vec<LineDecoration>)],
+) -> Option<WorkspacePaneSource<'a>> {
     let frame = frames.iter().find(|(buffer_id, _)| *buffer_id == window.buffer_id).map(|(_, frame)| frame)?;
     static EMPTY_DECORATIONS: std::sync::LazyLock<SharedDecorations> = std::sync::LazyLock::new(|| Arc::new(Vec::new()));
     let decorations = decorations.iter().find(|(buffer_id, _)| *buffer_id == window.buffer_id).map_or(&*EMPTY_DECORATIONS, |(_, spans)| spans);
@@ -2510,13 +2537,17 @@ fn paint_decorated_popup_text(
     decorations: &[DecorationSpan],
     base_style: CellStyle,
     tab_width: usize,
+    theme: EditorTheme,
 ) {
     let mut display_column = column;
     for (relative, grapheme) in line.text.grapheme_indices(true) {
         let range = line.source_start + relative..line.source_start + relative + grapheme.len();
         if let Some(overlay) = decoration_overlay_style(decorations, range) {
             let width = if grapheme == "\t" { tab_width - ((display_column - column) % tab_width) } else { display_width(grapheme, 1) };
-            apply_style_to_columns(row, display_column, display_column.saturating_add(width), merge_styles(base_style, overlay));
+            let mut style = merge_styles(base_style, overlay);
+            style.foreground = style.foreground.map(|color| theme.resolve(color));
+            style.background = style.background.map(|color| theme.resolve(color));
+            apply_style_to_columns(row, display_column, display_column.saturating_add(width), style);
             display_column = display_column.saturating_add(width);
         } else {
             display_column = display_column.saturating_add(display_width(grapheme, tab_width));

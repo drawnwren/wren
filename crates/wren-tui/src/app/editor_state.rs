@@ -132,6 +132,7 @@ impl App {
         self.provider_submitted.remove(&document_id);
         self.provider_refresh_due.remove(&document_id);
         self.provider_refresh_ranges.remove(&document_id);
+        self.provider_viewport_syntax.remove(&document_id);
         self.save_conflict = None;
         self.close_editor_popup();
         self.message = "took the current disk version; local edits were discarded".to_owned();
@@ -220,8 +221,40 @@ impl App {
         Ok(current)
     }
 
-    pub(super) fn status_overlay(&self) -> StatusOverlay {
-        let mode = match self.active.editor.mode() {
+    pub(super) fn status_overlay(&self) -> Arc<StatusOverlay> {
+        let (line, column) = self.active.editor.cursor_line_column();
+        let text = self.active.editor.text();
+        let line_count = text.line_of_byte(text.len_bytes()).saturating_add(1);
+        let diagnostic_count =
+            self.active.document.presentation_path().map_or(0, |path| self.diagnostics.iter().filter(|diagnostic| same_path(&diagnostic.path, path)).count());
+        let editor_mode = self.active.editor.mode();
+        let dirty = self.active.editor.is_dirty();
+        let read_only = self.active.editor.is_read_only();
+        let presentation_path = self.active.document.presentation_path();
+        let mut cached = self.status_overlays.borrow_mut();
+        if let Some(index) = cached.iter().position(|cached| {
+            cached.buffer_id == self.active.buffer_id
+                && cached.mode == editor_mode
+                && cached.line == line
+                && cached.column == column
+                && cached.line_count == line_count
+                && cached.dirty == dirty
+                && cached.read_only == read_only
+                && cached.mixed_line_endings == self.active.mixed_line_endings
+                && cached.diagnostic_count == diagnostic_count
+                && cached.theme == self.theme
+                && cached.path.as_deref() == presentation_path
+                && cached.display_name.as_deref() == self.active.display_name.as_deref()
+                && cached.git_branch.as_deref() == self.active.git_branch.as_deref()
+                && cached.message.as_ref() == self.message
+        }) {
+            let hit = cached.swap_remove(index);
+            let overlay = Arc::clone(&hit.overlay);
+            cached.push(hit);
+            return overlay;
+        }
+
+        let mode = match editor_mode {
             Mode::Normal => ("NORMAL", self.theme.color(CatppuccinColor::Blue)),
             Mode::Insert => ("INSERT", self.theme.color(CatppuccinColor::Green)),
             Mode::Replace => ("REPLACE", self.theme.color(CatppuccinColor::Red)),
@@ -239,8 +272,6 @@ impl App {
         if let Some(branch) = &self.active.git_branch {
             left.push(StatusSegment { text: format!("  {branch} ").into(), style: section_b });
         }
-        let diagnostic_count =
-            self.active.document.presentation_path().map_or(0, |path| self.diagnostics.iter().filter(|diagnostic| same_path(&diagnostic.path, path)).count());
         if diagnostic_count > 0 {
             left.push(StatusSegment {
                 text: format!("  {diagnostic_count} ").into(),
@@ -262,9 +293,6 @@ impl App {
                 style: section_c.with_foreground(CellColor::Rgb(self.theme.color(CatppuccinColor::Subtext0))),
             });
         }
-        let (line, column) = self.active.editor.cursor_line_column();
-        let text = self.active.editor.text();
-        let line_count = text.line_of_byte(text.len_bytes()).saturating_add(1);
         let progress = (line + 1).saturating_mul(100).checked_div(line_count).unwrap_or(100);
         let language = language_bundle(self.active.document.presentation_path()).language_id;
         let right = vec![
@@ -272,7 +300,29 @@ impl App {
             StatusSegment { text: format!(" {progress}% ").into(), style: section_b },
             StatusSegment { text: format!(" {}:{} ", line + 1, column + 1).into(), style: section_a },
         ];
-        StatusOverlay { left, right }
+        let overlay = Arc::new(StatusOverlay { left, right });
+        cached.push(CachedStatusOverlay {
+            buffer_id: self.active.buffer_id,
+            mode: editor_mode,
+            line,
+            column,
+            line_count,
+            dirty,
+            read_only,
+            mixed_line_endings: self.active.mixed_line_endings,
+            diagnostic_count,
+            theme: self.theme,
+            path: presentation_path.map(Path::to_path_buf),
+            display_name: self.active.display_name.clone(),
+            git_branch: self.active.git_branch.clone(),
+            message: self.message.as_str().into(),
+            overlay: Arc::clone(&overlay),
+        });
+        const STATUS_OVERLAY_CACHE_CAPACITY: usize = 16;
+        if cached.len() > STATUS_OVERLAY_CACHE_CAPACITY {
+            cached.remove(0);
+        }
+        overlay
     }
 
     pub(super) fn expression_context(&self) -> ExpressionContext {

@@ -1,19 +1,20 @@
 use super::*;
 
 impl App {
+    fn configured_language_server(&self) -> Option<LanguageServerInvocation> {
+        #[cfg(feature = "benchmarking")]
+        if let Some(server) = &self.benchmark_lsp_server {
+            return Some(server.clone());
+        }
+        language_server_invocation(self.active.document.presentation_path())
+    }
+
     pub(super) fn active_language_server(&self) -> Option<LanguageServerInvocation> {
-        language_server_invocation(self.active.document.presentation_path()).filter(|server| executable_exists(&server.program))
+        self.configured_language_server().filter(|server| executable_exists(&server.program))
     }
 
     pub(super) fn schedule_workspace_lsp_start(&mut self) {
-        self.lsp_start_due = self.lsp_start_candidate().map(|_| Instant::now() + LSP_START_IDLE_PERIOD);
-    }
-
-    pub(super) fn poll_lsp_start_due(&mut self) -> bool {
-        if self.lsp_start_due.is_some_and(|due| Instant::now() >= due) {
-            self.begin_lsp_start();
-        }
-        false
+        self.begin_lsp_start();
     }
 
     pub(super) fn begin_lsp_start(&mut self) {
@@ -26,7 +27,6 @@ impl App {
     }
 
     fn lsp_start_candidate(&mut self) -> Option<LanguageServerInvocation> {
-        self.lsp_start_due = None;
         if self.lsp_job.is_some() || self.activate_available_lsp() {
             return None;
         }
@@ -59,14 +59,14 @@ impl App {
             let server_state = server.clone();
             let root_state = root.clone();
             let environment = env::vars().map(|(name, value)| (name.into_boxed_str(), value.into_boxed_str())).collect::<BTreeMap<_, _>>();
-            match wren_scheduling::spawn_background_result("wren-lsp-start", move || {
+            match self.lsp_worker.try_submit(move || {
                 let result = connect_lsp(server_state, path, root_state, document_id, revision, text, environment).map_err(|error| error.to_string());
                 Box::new(move |app: &mut App| app.finish_lsp_start(result)) as LspCompletion
             }) {
                 Ok(receiver) => {
                     self.lsp_job = Some(LspJob { starting: true, language_id, navigation: None, receiver });
                 }
-                Err(error) => self.show_error(format!("start language server: {error}")),
+                Err(error) => self.show_error(format!("queue language server startup: {error}")),
             }
         }
     }
@@ -115,7 +115,7 @@ impl App {
     }
 
     fn activate_available_lsp(&mut self) -> bool {
-        let Some(server) = language_server_invocation(self.active.document.presentation_path()) else {
+        let Some(server) = self.configured_language_server() else {
             return false;
         };
         let root = self.lsp_root();
@@ -324,12 +324,14 @@ impl App {
         let document_id = self.active.document_id;
         let revision = self.active.editor.revision();
         let text = self.active.editor.contents().into_boxed_str();
-        let receiver = wren_scheduling::spawn_background_result(format!("wren-lsp-{name}"), move || {
-            let prepared = update_lsp_document(&mut lsp, document_id, revision, &text);
-            let complete = task(&mut lsp, document_id, revision, &text, prepared);
-            Box::new(move |app: &mut App| app.finish_lsp_background(lsp, complete)) as LspCompletion
-        })
-        .with_context(|| format!("spawn asynchronous {name} request"))?;
+        let receiver = self
+            .lsp_worker
+            .try_submit(move || {
+                let prepared = update_lsp_document(&mut lsp, document_id, revision, &text);
+                let complete = task(&mut lsp, document_id, revision, &text, prepared);
+                Box::new(move |app: &mut App| app.finish_lsp_background(lsp, complete)) as LspCompletion
+            })
+            .with_context(|| format!("queue asynchronous {name} request"))?;
         self.lsp_job = Some(LspJob { starting: false, language_id, navigation, receiver });
         if !message.is_empty() {
             self.message = message.to_owned();

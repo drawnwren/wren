@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
 use thiserror::Error;
@@ -70,7 +71,7 @@ impl FrameSlotExchange {
     fn new(limits: wren_scheduling::RuntimeLimits) -> Self {
         Self {
             frames: ArrayQueue::new(limits.frame_slots.max(2)),
-            controls: ArrayQueue::new(limits.pending_mutations.min(8).max(1)),
+            controls: ArrayQueue::new(limits.pending_mutations.clamp(1, 8)),
             stopped: AtomicBool::new(false),
             #[cfg(any(test, feature = "benchmarking"))]
             published: AtomicU64::new(0),
@@ -99,7 +100,8 @@ impl FrameSlotExchange {
         Ok(())
     }
 
-    fn take(&self) -> Option<DesiredGrid> {
+    fn take(&self, burst_wait: Option<Duration>) -> Option<DesiredGrid> {
+        let burst_deadline = burst_wait.map(|wait| Instant::now() + wait);
         loop {
             let mut newest = self.frames.pop();
             while let Some(frame) = self.frames.pop() {
@@ -118,6 +120,10 @@ impl FrameSlotExchange {
             }
             if self.stopped.load(Ordering::Acquire) {
                 return None;
+            }
+            if burst_deadline.is_some_and(|deadline| Instant::now() < deadline) {
+                std::hint::spin_loop();
+                continue;
             }
             thread::park();
         }
@@ -306,6 +312,7 @@ fn presenter_loop<B>(
 {
     let mut last_fully_written: Option<DesiredGrid> = None;
     let mut update = TerminalUpdate::default();
+    let mut presented_once = false;
     loop {
         while let Some(control) = queue.take_control() {
             let TerminalControl::Clipboard { selection, text } = control;
@@ -315,7 +322,11 @@ fn presenter_loop<B>(
                 return;
             }
         }
-        let Some(frame) = queue.take() else { return };
+        // A bounded post-presentation spin avoids a park/unpark round trip for
+        // paste, macro, key-repeat, and scroll bursts. Outside a burst the
+        // presenter still parks after at most this fixed interval.
+        const BURST_HANDOFF_WINDOW: Duration = Duration::from_micros(100);
+        let Some(frame) = queue.take(presented_once.then_some(BURST_HANDOFF_WINDOW)) else { return };
         diff_into(last_fully_written.as_ref(), &frame, &mut update);
         let write_result = backend.submit(&update).map_err(|error| error.to_string());
         if let Err(error) = write_result {
@@ -332,6 +343,7 @@ fn presenter_loop<B>(
             }
         }
         last_fully_written = Some(frame);
+        presented_once = true;
     }
 }
 

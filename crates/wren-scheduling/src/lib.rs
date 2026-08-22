@@ -24,12 +24,10 @@ pub struct RuntimeLimits {
 impl RuntimeLimits {
     #[must_use]
     pub fn for_terminal(columns: usize, rows: usize) -> Self {
-        let mut limits = Self::default();
         // Three retained frames plus a modest amount of row-cache headroom.
         // Cells currently occupy more than one byte, so this is a byte budget
         // for admission/reporting rather than a packed-memory assumption.
-        limits.retained_row_bytes = columns.max(1).saturating_mul(rows.max(1)).saturating_mul(3).saturating_mul(32);
-        limits
+        Self { retained_row_bytes: columns.max(1).saturating_mul(rows.max(1)).saturating_mul(3).saturating_mul(32), ..Self::default() }
     }
 }
 
@@ -54,7 +52,14 @@ pub fn mark_interactive() {
     let _ = qos_threads::set_current_thread(qos_threads::Qos::High);
 
     #[cfg(target_vendor = "apple")]
-    objc2_foundation::NSThread::currentThread().setQualityOfService(objc2_foundation::NSQualityOfService::UserInteractive);
+    {
+        // `pthread_setschedparam`, used by thread-priority, can replace the
+        // scheduling metadata installed earlier. Apply the explicit
+        // UserInteractive QoS last so latency-sensitive UI and presenter
+        // threads retain the intended performance-core class under load.
+        let _ = thread_priority::ThreadPriority::Max.set_for_current();
+        objc2_foundation::NSThread::currentThread().setQualityOfService(objc2_foundation::NSQualityOfService::UserInteractive);
+    }
 }
 
 /// Marks the calling thread as throughput-oriented background work.

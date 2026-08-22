@@ -67,7 +67,13 @@ impl<M: PersistenceMessage + Send + 'static> PersistenceWorker<M> {
         run: impl FnOnce(mpsc::Receiver<M>) + Send + 'static,
     ) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(capacity);
-        let join = wren_scheduling::spawn_background(name, move || run(receiver)).with_context(|| format!("spawn {name}"))?;
+        let (ready, started) = mpsc::sync_channel(0);
+        let join = wren_scheduling::spawn_background(name, move || {
+            let _ = ready.send(());
+            run(receiver);
+        })
+        .with_context(|| format!("spawn {name}"))?;
+        started.recv().with_context(|| format!("start {name}"))?;
         Ok(Self {
             sender,
             join: Some(join),

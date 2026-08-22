@@ -2,6 +2,7 @@
 
 mod gpu;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::ops::Range;
@@ -549,9 +550,21 @@ fn parse_tree_sitter(text: &str, language_id: &str, previous: Option<&Tree>) -> 
 
     let supported = language_id.parse::<SupportLang>().ok()?;
     let language = supported.get_ts_language();
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&language).ok()?;
-    parser.parse(text, previous)
+    let canonical_id = BUNDLED_LANGUAGES.iter().find(|bundled| bundled.language == supported)?.id;
+    thread_local! {
+        static PARSERS: RefCell<BTreeMap<&'static str, tree_sitter::Parser>> = const { RefCell::new(BTreeMap::new()) };
+    }
+    PARSERS.with_borrow_mut(|parsers| {
+        let parser = match parsers.entry(canonical_id) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let mut parser = tree_sitter::Parser::new();
+                parser.set_language(&language).ok()?;
+                entry.insert(parser)
+            }
+        };
+        parser.parse(text, previous)
+    })
 }
 
 fn query_tree_sitter_spans_for_tree(text: &str, language_id: &str, tree: &Tree, workers: usize) -> Option<Vec<HighlightSpan>> {
@@ -560,27 +573,26 @@ fn query_tree_sitter_spans_for_tree(text: &str, language_id: &str, tree: &Tree, 
     let supported = language_id.parse::<SupportLang>().ok()?;
     let language = supported.get_ts_language();
     let query = cached_highlight_query(language_id, &language)?;
-    let capture_kinds = query.capture_names().iter().map(|kind| Arc::<str>::from(*kind)).collect::<Vec<_>>();
-    let pattern_priorities = query_pattern_priorities(&query);
-    let capture_offsets = query_capture_offsets(&query);
     let root = tree.root_node();
     let ranges = query_worker_ranges(root, text.len(), workers);
     let mut spans = if let [range] = ranges.as_slice() {
-        collect_query_spans(&query, root, text, &capture_kinds, &pattern_priorities, &capture_offsets, range.clone())
+        collect_query_spans(&query.query, root, text, &query.capture_kinds, &query.pattern_priorities, &query.capture_offsets, range.clone())
     } else {
-        std::thread::scope(|scope| {
+        let mut chunks = std::thread::scope(|scope| {
             let handles = ranges.into_iter().map(|range| {
                 let query = &query;
-                let capture_kinds = &capture_kinds;
-                let pattern_priorities = &pattern_priorities;
-                let capture_offsets = &capture_offsets;
-                scope.spawn(move || collect_query_spans(query, root, text, capture_kinds, pattern_priorities, capture_offsets, range))
+                scope.spawn(move || {
+                    collect_query_spans(&query.query, root, text, &query.capture_kinds, &query.pattern_priorities, &query.capture_offsets, range)
+                })
             });
             handles.map(|handle| handle.join().ok()).collect::<Option<Vec<_>>>()
-        })?
-        .into_iter()
-        .flatten()
-        .collect()
+        })?;
+        let span_count = chunks.iter().map(Vec::len).sum();
+        let mut spans = Vec::with_capacity(span_count);
+        for chunk in &mut chunks {
+            spans.append(chunk);
+        }
+        spans
     };
     normalize_highlight_spans(&mut spans);
     Some(spans)
@@ -595,13 +607,10 @@ fn query_tree_sitter_spans_for_ranges(text: &str, language_id: &str, tree: &Tree
     let supported = language_id.parse::<SupportLang>().ok()?;
     let language = supported.get_ts_language();
     let query = cached_highlight_query(language_id, &language)?;
-    let capture_kinds = query.capture_names().iter().map(|kind| Arc::<str>::from(*kind)).collect::<Vec<_>>();
-    let pattern_priorities = query_pattern_priorities(&query);
-    let capture_offsets = query_capture_offsets(&query);
     let root = tree.root_node();
     let mut spans = ranges
         .iter()
-        .flat_map(|range| collect_query_spans(&query, root, text, &capture_kinds, &pattern_priorities, &capture_offsets, range.clone()))
+        .flat_map(|range| collect_query_spans(&query.query, root, text, &query.capture_kinds, &query.pattern_priorities, &query.capture_offsets, range.clone()))
         .collect::<Vec<_>>();
     normalize_highlight_spans(&mut spans);
     Some(spans)
@@ -624,19 +633,25 @@ fn query_worker_ranges(root: tree_sitter::Node<'_>, text_len: usize, workers: us
     boundaries.windows(2).map(|range| range[0]..range[1]).collect()
 }
 
+type QueryCaptureOffset = (u32, [isize; 4]);
+
 fn collect_query_spans(
     query: &Query,
     root: tree_sitter::Node<'_>,
     text: &str,
     capture_kinds: &[Arc<str>],
     pattern_priorities: &[u32],
-    capture_offsets: &[Vec<(u32, [isize; 4])>],
+    capture_offsets: &[Vec<QueryCaptureOffset>],
     range: Range<usize>,
 ) -> Vec<HighlightSpan> {
+    let span_capacity = range.len().div_ceil(4);
     let mut cursor = QueryCursor::new();
     cursor.set_byte_range(range);
     let mut matches = cursor.matches(query, root, text.as_bytes());
-    let mut spans = Vec::new();
+    // Native highlight queries average several captures per source token.
+    // Reserve once from the bounded byte range so large-file startup does not
+    // repeatedly grow and copy the same capture vector.
+    let mut spans = Vec::with_capacity(span_capacity);
     while let Some(query_match) = matches.next() {
         if !satisfies_neovim_predicates(query, query_match, text) {
             continue;
@@ -659,7 +674,6 @@ fn collect_query_spans(
             }
         }
     }
-    normalize_highlight_spans(&mut spans);
     spans
 }
 
@@ -679,7 +693,7 @@ fn query_pattern_priorities(query: &Query) -> Vec<u32> {
         .collect()
 }
 
-fn query_capture_offsets(query: &Query) -> Vec<Vec<(u32, [isize; 4])>> {
+fn query_capture_offsets(query: &Query) -> Vec<Vec<QueryCaptureOffset>> {
     (0..query.pattern_count())
         .map(|pattern_index| {
             query
@@ -732,15 +746,26 @@ fn highlight_coordinate_order(left: &HighlightSpan, right: &HighlightSpan) -> st
     (left.range.start, std::cmp::Reverse(left.range.end)).cmp(&(right.range.start, std::cmp::Reverse(right.range.end)))
 }
 
-fn cached_highlight_query(language_id: &str, language: &tree_sitter::Language) -> Option<Arc<Query>> {
-    static CACHE: OnceLock<Mutex<BTreeMap<&'static str, Arc<Query>>>> = OnceLock::new();
+struct CachedHighlightQuery {
+    query: Query,
+    capture_kinds: Box<[Arc<str>]>,
+    pattern_priorities: Box<[u32]>,
+    capture_offsets: Box<[Vec<QueryCaptureOffset>]>,
+}
+
+fn cached_highlight_query(language_id: &str, language: &tree_sitter::Language) -> Option<Arc<CachedHighlightQuery>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<&'static str, Arc<CachedHighlightQuery>>>> = OnceLock::new();
 
     let (canonical_id, source) = highlight_query_source(language_id)?;
     let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
     if let Some(query) = cache.lock().get(canonical_id) {
         return Some(Arc::clone(query));
     }
-    let query = Arc::new(Query::new(language, source).ok()?);
+    let query = Query::new(language, source).ok()?;
+    let capture_kinds = query.capture_names().iter().map(|kind| Arc::<str>::from(*kind)).collect();
+    let pattern_priorities = query_pattern_priorities(&query).into_boxed_slice();
+    let capture_offsets = query_capture_offsets(&query).into_boxed_slice();
+    let query = Arc::new(CachedHighlightQuery { query, capture_kinds, pattern_priorities, capture_offsets });
     cache.lock().insert(canonical_id, Arc::clone(&query));
     Some(query)
 }
@@ -983,7 +1008,7 @@ impl ProviderProcess {
         if !program.exists() {
             return Err(ProviderError::MissingProgram(program.to_path_buf()));
         }
-        let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut child = background_process_command(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let input = child.stdin.take().ok_or(ProviderError::Closed)?;
         let output = child.stdout.take().ok_or(ProviderError::Closed)?;
         Ok(Self { child, input: BufWriter::new(input), output: BufReader::new(output) })
@@ -999,6 +1024,20 @@ impl ProviderProcess {
         }
         Ok(serde_json::from_str(&line)?)
     }
+}
+
+fn background_process_command(program: &Path) -> Command {
+    // Provider parsing is derived state. Keep the separate failure domain, but
+    // ensure the process and every descendant stay below physical input even
+    // when an embedding executable does not install Wren's thread QoS class.
+    for nice in [Path::new("/usr/bin/nice"), Path::new("/bin/nice")] {
+        if nice.is_file() {
+            let mut command = Command::new(nice);
+            command.args(["-n", "10"]).arg(program);
+            return command;
+        }
+    }
+    Command::new(program)
 }
 
 impl Drop for ProviderProcess {
@@ -1268,7 +1307,7 @@ mod tests {
                 document_id,
                 demand: ProviderDemand {
                     revision: DocumentRevision::new(2),
-                    visible: vec![0..source.len().saturating_add(16)],
+                    visible: std::iter::once(0..source.len().saturating_add(16)).collect(),
                     near_viewport: Vec::new(),
                     priority: Priority::Visible,
                 },

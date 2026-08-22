@@ -42,13 +42,18 @@ WORKSPACE AUTHORITY          DERIVED / EXTENSION STATE
    unsaved state; highlighting may arrive progressively. Restoring a position
    deep in a never-indexed file is B2, not B1. `time_to_speculative_frame`,
    `time_to_correct_frame`, `time_to_interactive` reported separately.
+   `time_to_interactive` ends only after the correct frame has completed
+   Termina serialization and a successful OS write and control has returned to
+   the input-ready loop; terminal-emulator parsing and display are excluded.
 3. **Latency.** All `RealtimeCommand`s (see Command execution) satisfy
    `physical-input-read → desired-frame-ready` aggregate p99 < 77,654ns on a
    pinned bare-metal runner with fixed workloads, with tighter per-command
    gates recorded by the harness. Long-running native commands gate at
    62,258ns p99 and 63,969ns maximum yield gaps and execute as cancellable
    tasks. `input → terminal-write-completed` is a hard p99 < 103,626ns gate
-   with zero dropped or missing samples. Freshness SLOs gate alongside latency
+   with zero dropped or missing samples. Completion means Termina serialization
+   followed by successful acceptance into an OS terminal-write buffer; it does
+   not mean terminal-emulator parsing or photons. Freshness SLOs gate alongside latency
    per `DocumentClass`. The hardware key-to-photon rig is a mandatory hard
    gate at 81% of its recorded baseline; absence fails rather than degrading
    to a software proxy.
@@ -623,7 +628,8 @@ events**; macro-replayed keys are excluded. Recorded:
 1. physical input → transaction commit
 2. physical input → desired-frame-ready — **hard gate, RealtimeCommands only**
 3. TaskCommand yield-to-UI latency (p99 < 62,258ns; max < 63,969ns) + cancellation latency
-4. input → terminal-write-completed (hard p99 < 103,626ns; no drops)
+4. input → terminal-write-completed (Termina serialization + successful OS
+   write acceptance; hard p99 < 103,626ns; no drops; excludes emulator/display)
 5. provider freshness + queue depth (gated per DocumentClass)
 6. snapshot retention (`oldest_live_revision`, bytes)
 7. memory peak/steady

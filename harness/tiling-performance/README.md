@@ -2,16 +2,19 @@
 
 Measures Wren's complete empty-startup Penrose render path: production `App`
 composition, exact tiling/vector work, desired-grid publication, Presenter
-diffing, high-resolution quad rasterization, zlib/Kitty graphics encoding, and
-completed Termina byte serialization. Wren targets Ghostty directly, so this
-probe always measures the same smooth raster path as the editor.
+diffing, high-resolution quad rasterization, zlib/Kitty graphics encoding,
+completed Termina byte serialization, and acceptance by an OS Unix-socket
+write. The isolated child explicitly identifies as Ghostty and reports the
+Kitty graphics protocol; the parent rejects a mismatched identity. Emulator
+parsing and display are outside this probe and belong to the physical rig.
 
 The fixed scenarios cover warm animation at 120×40 and 240×80, cold tiling
 construction at 120×40, and alternating 120×40/160×50 resize frames. Reports
 separate desired-frame, diff, terminal-write, and aggregate distributions.
 Every stage has a hard p99 target more than 10% below the pre-optimization
-measurement, and the aggregate path also gates the worst observed frame. A run
-fails if the Presenter drops a frame or does not fully write every publication.
+measurement, and the aggregate path also gates the worst observed frame,
+retaining that exact maximum outside the quantized HDR histogram. A run fails
+if the Presenter drops a frame or does not fully write every publication.
 
 ```sh
 cargo run -p wren-tiling-performance --release -- \

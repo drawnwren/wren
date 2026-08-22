@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-benchmarking = ["wren-command/benchmarking", "wren-presenter/benchmarking"]
+benchmarking = ["wren-command/benchmarking", "wren-presenter/benchmarking", "wren-term/benchmarking"]
 
 [[bin]]
 name = "wren"
@@ -19,6 +19,7 @@ merge3.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+smallvec.workspace = true
 toml.workspace = true
 tempfile.workspace = true
 vt100.workspace = true

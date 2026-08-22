@@ -488,6 +488,7 @@ pub struct Editor {
     read_only: bool,
     ignore_case: bool,
     smart_case: bool,
+    search_generation: u64,
     clipboard_unnamed: bool,
     expand_tab: bool,
     tab_stop: usize,
@@ -530,6 +531,7 @@ impl Editor {
             read_only: false,
             ignore_case: false,
             smart_case: false,
+            search_generation: 0,
             clipboard_unnamed: false,
             expand_tab: false,
             tab_stop: 4,
@@ -541,6 +543,7 @@ impl Editor {
     }
 
     pub fn set_search_options(&mut self, ignore_case: bool, smart_case: bool) {
+        let changed = self.ignore_case != ignore_case || self.smart_case != smart_case;
         self.ignore_case = ignore_case;
         self.smart_case = smart_case;
         if let Some(search) = &mut self.state.search
@@ -548,6 +551,9 @@ impl Editor {
         {
             search.compiled = compiled;
             search.cache = RefCell::default();
+        }
+        if changed {
+            self.search_generation = self.search_generation.wrapping_add(1);
         }
     }
 
@@ -643,6 +649,7 @@ impl Editor {
         }
         self.state = state;
         self.insert_group = None;
+        self.search_generation = self.search_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -747,11 +754,20 @@ impl Editor {
     }
 
     pub fn set_search(&mut self, pattern: impl Into<Box<str>>, direction: SearchDirection) -> Result<(), EngineError> {
-        self.state.set_search(pattern, direction, self.ignore_case, self.smart_case)
+        self.state.set_search(pattern, direction, self.ignore_case, self.smart_case)?;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        Ok(())
     }
 
     pub fn clear_search(&mut self) {
-        self.state.search = None;
+        if self.state.search.take().is_some() {
+            self.search_generation = self.search_generation.wrapping_add(1);
+        }
+    }
+
+    #[must_use]
+    pub const fn search_generation(&self) -> u64 {
+        self.search_generation
     }
 
     #[must_use]
@@ -2497,49 +2513,52 @@ fn frame_matching_pair(text: &FrameText, byte: usize) -> usize {
     let Some((origin, character)) = candidate else {
         return byte;
     };
-    let (open, close, forward) = match character {
-        '(' => ('(', ')', true),
-        '[' => ('[', ']', true),
-        '{' => ('{', '}', true),
-        ')' => ('(', ')', false),
-        ']' => ('[', ']', false),
-        '}' => ('{', '}', false),
-        _ => return byte,
-    };
+    match character {
+        '(' => frame_matching_pair_forward(text, origin, '(', ')'),
+        '[' => frame_matching_pair_forward(text, origin, '[', ']'),
+        '{' => frame_matching_pair_forward(text, origin, '{', '}'),
+        ')' => frame_matching_pair_backward(text, origin, '(', ')'),
+        ']' => frame_matching_pair_backward(text, origin, '[', ']'),
+        '}' => frame_matching_pair_backward(text, origin, '{', '}'),
+        _ => None,
+    }
+    .unwrap_or(byte)
+}
+
+fn frame_matching_pair_forward(text: &FrameText, origin: usize, open: char, close: char) -> Option<usize> {
     let mut depth = 0_u32;
-    if forward {
-        let mut cursor = text.cursor(origin);
-        while let Some(current) = cursor.next() {
-            if current == open {
-                depth = depth.saturating_add(1);
-            } else if current == close {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return text.previous_char_boundary(cursor.byte());
-                }
+    let mut cursor = text.cursor(origin);
+    while let Some(current) = cursor.next() {
+        if current == open {
+            depth = depth.saturating_add(1);
+        } else if current == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(text.previous_char_boundary(cursor.byte()));
             }
-        }
-    } else {
-        let mut cursor = origin;
-        loop {
-            let Some(current) = text.character_at(cursor) else {
-                break;
-            };
-            if current == close {
-                depth = depth.saturating_add(1);
-            } else if current == open {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return cursor;
-                }
-            }
-            if cursor == 0 {
-                break;
-            }
-            cursor = text.previous_char_boundary(cursor);
         }
     }
-    byte
+    None
+}
+
+fn frame_matching_pair_backward(text: &FrameText, origin: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0_u32;
+    let mut cursor = origin;
+    while let Some(current) = text.character_at(cursor) {
+        if current == close {
+            depth = depth.saturating_add(1);
+        } else if current == open {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(cursor);
+            }
+        }
+        if cursor == 0 {
+            break;
+        }
+        cursor = text.previous_char_boundary(cursor);
+    }
+    None
 }
 
 fn frame_find_on_line(text: &FrameText, byte: usize, needle: char, forward: bool) -> usize {

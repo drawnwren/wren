@@ -1,17 +1,19 @@
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use wren_presenter::{PresentationObserver, Presenter};
-use wren_term::{TerminaBackend, TerminalBackend, TerminalError, TerminalInput, TerminalKey, TerminalKeyCode};
+use wren_term::{KernelTerminalWriteProbe, KernelTerminalWriter, TerminaBackend, TerminalBackend, TerminalError, TerminalInput, TerminalKey, TerminalKeyCode};
 use wren_types::Modifiers;
 use wren_view::{CatppuccinColor, CellColor, DesiredGrid, TerminalUpdate, ViewportLayout, diff_into};
 
-use super::{App, BufferDecorations, QuickfixEntry, SearchDirection, Severity, StartupScreen, desired_frame, poll_app_work};
+use super::{
+    App, BufferDecorations, LanguageServerInvocation, QuickfixEntry, SearchDirection, Severity, StartupScreen, desired_frame, poll_app_work,
+    poll_app_work_before_frame,
+};
 
 const WIDTH: usize = 120;
 const HEIGHT: usize = 40;
@@ -22,6 +24,7 @@ pub struct ProductionLatencySample {
     pub scenario: Box<str>,
     pub input_nanos: u64,
     pub app_poll_nanos: u64,
+    pub viewport_sync_nanos: u64,
     pub provider_schedule_nanos: u64,
     pub desired_frame_nanos: u64,
     pub input_to_desired_frame_nanos: u64,
@@ -43,6 +46,9 @@ pub struct ProductionLatencyReport {
     pub open_nanos: u64,
     pub first_desired_frame_nanos: u64,
     pub open_to_first_terminal_write_nanos: u64,
+    pub lsp_start_nanos: u64,
+    pub lsp_ready_nanos: u64,
+    pub terminal_write_boundary: Box<str>,
     pub setup_presentations: u64,
     pub published_frames: u64,
     pub dropped_frames: u64,
@@ -72,33 +78,20 @@ pub struct TilingPerformanceReport {
     pub published_frames: u64,
     pub dropped_frames: u64,
     pub presented_frames: u64,
+    pub terminal_program: Option<Box<str>>,
+    pub graphics_protocol: Box<str>,
+    pub terminal_write_boundary: Box<str>,
     pub samples: Vec<TilingPerformanceSample>,
 }
 
-#[derive(Default)]
-struct CountingWriter {
-    bytes: u64,
-}
-
-impl Write for CountingWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        std::hint::black_box(buffer);
-        self.bytes = self.bytes.saturating_add(u64::try_from(buffer.len()).unwrap_or(u64::MAX));
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 struct MeasuringBackend {
-    terminal: TerminaBackend<CountingWriter>,
+    terminal: TerminaBackend<KernelTerminalWriter>,
 }
 
 impl MeasuringBackend {
     fn new() -> Result<Self> {
-        Ok(Self { terminal: TerminaBackend::new(CountingWriter::default()) })
+        let (writer, _probe) = KernelTerminalWriter::open()?;
+        Ok(Self { terminal: TerminaBackend::new(writer) })
     }
 }
 
@@ -114,30 +107,13 @@ fn terminal_update_operations(update: &TerminalUpdate) -> usize {
     2 + update.rows.len() + usize::from(update.clear) + usize::from(update.raster_overlay.is_some())
 }
 
-#[derive(Clone, Default)]
-struct SharedCountingWriter {
-    bytes: Arc<AtomicU64>,
-}
-
-impl Write for SharedCountingWriter {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        std::hint::black_box(buffer);
-        self.bytes.fetch_add(u64::try_from(buffer.len()).unwrap_or(u64::MAX), Ordering::Relaxed);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 struct TilingProbe {
     app: App,
     layout: ViewportLayout,
-    diagnostic_terminal: TerminaBackend<CountingWriter>,
-    presenter: Presenter<TerminaBackend<SharedCountingWriter>>,
+    diagnostic_terminal: TerminaBackend<KernelTerminalWriter>,
+    presenter: Presenter<TerminaBackend<KernelTerminalWriter>>,
     presented: mpsc::Receiver<u64>,
-    presenter_bytes: Arc<AtomicU64>,
+    presenter_writes: KernelTerminalWriteProbe,
     previous: Option<DesiredGrid>,
     diagnostic_update: TerminalUpdate,
     setup_presentations: u64,
@@ -154,9 +130,9 @@ impl TilingProbe {
         let mut layout = ViewportLayout::new(WIDTH, HEIGHT);
         layout.configure_dotfile_profile();
         app.resize_terminal(HEIGHT, WIDTH);
-        let diagnostic_terminal = TerminaBackend::new(CountingWriter::default());
-        let presenter_writer = SharedCountingWriter::default();
-        let presenter_bytes = Arc::clone(&presenter_writer.bytes);
+        let (diagnostic_writer, _diagnostic_probe) = KernelTerminalWriter::open()?;
+        let diagnostic_terminal = TerminaBackend::new(diagnostic_writer);
+        let (presenter_writer, presenter_writes) = KernelTerminalWriter::open()?;
         let backend = TerminaBackend::new(presenter_writer);
         let (presented_sender, presented) = mpsc::sync_channel(1);
         let observer: PresentationObserver = Arc::new(move |epoch| {
@@ -169,7 +145,7 @@ impl TilingProbe {
             diagnostic_terminal,
             presenter,
             presented,
-            presenter_bytes,
+            presenter_writes,
             previous: None,
             diagnostic_update: TerminalUpdate::default(),
             setup_presentations: 0,
@@ -210,7 +186,7 @@ impl TilingProbe {
         self.set_animation_time(elapsed);
         let width = self.layout.width;
         let height = self.layout.height;
-        let bytes_before = self.presenter_bytes.load(Ordering::Relaxed);
+        let bytes_before = self.presenter_writes.accepted_bytes();
         let started = Instant::now();
         let frame = desired_frame(&mut self.layout, &self.app);
         let desired_frame_nanos = elapsed_nanos(started);
@@ -220,7 +196,7 @@ impl TilingProbe {
         let presented = self.presented.recv_timeout(Duration::from_secs(5)).context("tiling performance presentation timed out")?;
         anyhow::ensure!(presented == epoch, "presenter completed an unexpected epoch");
         let full_render_nanos = elapsed_nanos(started);
-        let terminal_bytes = self.presenter_bytes.load(Ordering::Relaxed).saturating_sub(bytes_before);
+        let terminal_bytes = self.presenter_writes.accepted_bytes().saturating_sub(bytes_before);
 
         // These component clocks replay the same diff/write against a private
         // backend after the production presenter has completed. They expose
@@ -256,7 +232,8 @@ impl TilingProbe {
 
 /// Measures the complete no-buffer tiling path through the production `App`,
 /// desired grid construction, Presenter diffing, and completed Termina byte
-/// serialization. Component diff/write clocks replay the already-presented
+/// serialization and acceptance by an OS Unix-socket buffer. Component
+/// diff/write clocks replay the already-presented
 /// frame against a private backend and are excluded from the aggregate clock.
 /// Geometry/cache resets and viewport resizes happen before their timed
 /// `desired_frame` call only where the named scenario requires them.
@@ -298,13 +275,16 @@ pub fn run_tiling_performance_probe(iterations: u64) -> Result<TilingPerformance
     let setup_presentations = probe.setup_presentations;
     let stats = probe.presenter.finish()?;
     Ok(TilingPerformanceReport {
-        schema: 1,
+        schema: 2,
         workload: "full_tui_empty_startup_tiling_desired_grid_presenter_diff_termina".into(),
         requested_iterations: iterations,
         setup_presentations,
         published_frames: stats.published_frames,
         dropped_frames: stats.dropped_frames,
         presented_frames: stats.presented_frames,
+        terminal_program: std::env::var("TERM_PROGRAM").ok().map(Into::into),
+        graphics_protocol: "kitty-graphics".into(),
+        terminal_write_boundary: "termina_serialization_and_os_unix_socket_acceptance_excludes_emulator_parse_and_display".into(),
         samples,
     })
 }
@@ -328,6 +308,9 @@ struct Probe {
     presenter: Presenter<MeasuringBackend>,
     presented: mpsc::Receiver<u64>,
     samples: Vec<ProductionLatencySample>,
+    lsp_clock: Instant,
+    lsp_start_nanos: Option<u64>,
+    lsp_ready_nanos: Option<u64>,
 }
 
 struct PreparedApp {
@@ -343,6 +326,30 @@ struct StartedProbe {
 }
 
 impl Probe {
+    fn observe_lsp_startup(&mut self) {
+        let elapsed = elapsed_nanos(self.lsp_clock);
+        if self.lsp_start_nanos.is_none() && (self.app.lsp_job.as_ref().is_some_and(|job| job.starting) || !self.app.lsps.is_empty()) {
+            self.lsp_start_nanos = Some(elapsed);
+        }
+        if self.lsp_ready_nanos.is_none() && !self.app.lsps.is_empty() {
+            self.lsp_ready_nanos = Some(elapsed);
+        }
+    }
+
+    fn await_lsp_startup(&mut self) -> Result<(u64, u64)> {
+        let timeout = self.lsp_clock + Duration::from_secs(5);
+        while self.lsp_ready_nanos.is_none() && Instant::now() < timeout {
+            let _ = poll_app_work(&mut self.app)?;
+            self.observe_lsp_startup();
+            if self.lsp_ready_nanos.is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let started = self.lsp_start_nanos.context("production language server did not start")?;
+        let ready = self.lsp_ready_nanos.context("production language server did not initialize")?;
+        Ok((started, ready))
+    }
+
     fn present_setup(&mut self) -> Result<()> {
         let frame = desired_frame(&mut self.layout, &self.app);
         let epoch = frame.epoch;
@@ -358,13 +365,13 @@ impl Probe {
         let input_nanos = elapsed_nanos(started);
 
         let poll_started = Instant::now();
-        let _changed = poll_app_work(&mut self.app)?;
+        let _changed = poll_app_work_before_frame(&mut self.app)?;
         let app_poll_nanos = elapsed_nanos(poll_started);
         self.app.capture_debug_output();
 
-        let schedule_started = Instant::now();
-        self.app.schedule_provider_refreshes(self.layout.height);
-        let provider_schedule_nanos = elapsed_nanos(schedule_started);
+        let viewport_started = Instant::now();
+        self.app.sync_viewports_to_cursors(self.layout.height);
+        let viewport_sync_nanos = elapsed_nanos(viewport_started);
 
         let frame_started = Instant::now();
         let frame = desired_frame(&mut self.layout, &self.app);
@@ -372,6 +379,14 @@ impl Probe {
         let input_to_desired_frame_nanos = elapsed_nanos(started);
         let epoch = frame.epoch;
         self.presenter.publish(frame)?;
+        let schedule_started = Instant::now();
+        self.app.schedule_provider_refreshes_for_current_viewports(self.layout.height);
+        let provider_schedule_nanos = elapsed_nanos(schedule_started);
+        // Match the production loop: startup integration follows foreground
+        // publication immediately and does not wait for terminal completion
+        // or an idle input period.
+        let _ = self.app.poll_lsp();
+        self.observe_lsp_startup();
         let presented = self.presented.recv_timeout(Duration::from_secs(5)).context("production latency presenter timed out")?;
         anyhow::ensure!(presented == epoch, "presenter completed an unexpected epoch");
         let input_to_terminal_write_nanos = elapsed_nanos(started);
@@ -379,6 +394,7 @@ impl Probe {
             scenario: scenario.into(),
             input_nanos,
             app_poll_nanos,
+            viewport_sync_nanos,
             provider_schedule_nanos,
             desired_frame_nanos,
             input_to_desired_frame_nanos,
@@ -395,16 +411,26 @@ impl Probe {
 pub fn run_production_latency_probe(iterations: u64) -> Result<ProductionLatencyReport> {
     let (source_file, source) = production_fixture()?;
     let source_path = source_file.path();
+    let benchmark_lsp = std::env::current_exe().context("locate benchmark language server host")?;
+    let server = LanguageServerInvocation {
+        program: benchmark_lsp.to_string_lossy().into_owned(),
+        arguments: vec!["--internal-lsp-host".to_owned()],
+        language_id: "rust".to_owned(),
+        initialization_options: serde_json::Value::Null,
+        settings: serde_json::Value::Null,
+    };
     let open_started = Instant::now();
-    let app = App::open(Some(source_path), None).context("open production latency fixture")?;
+    let lsp_clock = open_started;
+    let app = App::open_with_benchmark_lsp(source_path, server).context("open production latency fixture")?;
     let open_nanos = elapsed_nanos(open_started);
     let prepared = prepare_app(app, source_path, source)?;
-    let StartedProbe { mut probe, first_desired_frame_nanos, open_to_first_terminal_write_nanos } = start_probe(prepared.app, open_started)?;
+    let StartedProbe { mut probe, first_desired_frame_nanos, open_to_first_terminal_write_nanos } = start_probe(prepared.app, open_started, lsp_clock)?;
     let samples_per_case = run_probe_workload(&mut probe, iterations)?;
+    let (lsp_start_nanos, lsp_ready_nanos) = probe.await_lsp_startup()?;
     let samples = std::mem::take(&mut probe.samples);
     let stats = probe.presenter.finish()?;
     Ok(ProductionLatencyReport {
-        schema: 2,
+        schema: 4,
         workload: "full_tui_app_large_rust_14000_lines_active_syntax_semantic_search_git_diagnostics".into(),
         width: WIDTH,
         height: HEIGHT,
@@ -417,6 +443,9 @@ pub fn run_production_latency_probe(iterations: u64) -> Result<ProductionLatency
         open_nanos,
         first_desired_frame_nanos,
         open_to_first_terminal_write_nanos,
+        lsp_start_nanos,
+        lsp_ready_nanos,
+        terminal_write_boundary: "termina_serialization_and_os_unix_socket_acceptance_excludes_emulator_parse_and_display".into(),
         setup_presentations: samples_per_case,
         published_frames: stats.published_frames,
         dropped_frames: stats.dropped_frames,
@@ -469,7 +498,7 @@ fn prepare_app(mut app: App, source_path: &Path, source: String) -> Result<Prepa
     Ok(PreparedApp { app, syntax_spans, semantic_spans: semantic_spans_count })
 }
 
-fn start_probe(mut app: App, open_started: Instant) -> Result<StartedProbe> {
+fn start_probe(mut app: App, open_started: Instant, lsp_clock: Instant) -> Result<StartedProbe> {
     let mut layout = ViewportLayout::new(WIDTH, HEIGHT);
     layout.configure_dotfile_profile();
     app.resize_terminal(HEIGHT, WIDTH);
@@ -489,7 +518,11 @@ fn start_probe(mut app: App, open_started: Instant) -> Result<StartedProbe> {
     let presented_epoch = presented.recv_timeout(Duration::from_secs(5)).context("first production frame was not presented")?;
     anyhow::ensure!(presented_epoch == first_epoch, "presenter completed an unexpected first epoch");
     let open_to_first_terminal_write_nanos = elapsed_nanos(open_started);
-    Ok(StartedProbe { probe: Probe { app, layout, presenter, presented, samples: Vec::new() }, first_desired_frame_nanos, open_to_first_terminal_write_nanos })
+    Ok(StartedProbe {
+        probe: Probe { app, layout, presenter, presented, samples: Vec::new(), lsp_clock, lsp_start_nanos: None, lsp_ready_nanos: None },
+        first_desired_frame_nanos,
+        open_to_first_terminal_write_nanos,
+    })
 }
 
 fn run_probe_workload(probe: &mut Probe, iterations: u64) -> Result<u64> {

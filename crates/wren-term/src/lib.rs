@@ -4,6 +4,16 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::time::Duration;
 
+#[cfg(any(test, feature = "benchmarking"))]
+use std::io::Read;
+#[cfg(any(test, feature = "benchmarking"))]
+use std::os::unix::net::UnixStream;
+#[cfg(any(test, feature = "benchmarking"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+#[cfg(any(test, feature = "benchmarking"))]
+use std::thread;
+
 use base64::Engine as _;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -14,7 +24,7 @@ use termina::{Event, Parser, PlatformTerminal, Terminal};
 use thiserror::Error;
 use wren_types::Modifiers;
 pub use wren_types::{KeyCode as TerminalKeyCode, KeyEvent as TerminalKey};
-use wren_view::{CellColor, CellStyle, RasterQuad, TerminalUpdate};
+use wren_view::{CellColor, CellRow, CellStyle, RasterQuad, TerminalUpdate};
 
 pub trait TerminalBackend {
     type Error;
@@ -26,6 +36,70 @@ pub trait TerminalBackend {
     /// from the physical-input path.
     fn copy_osc52(&mut self, _selection: ClipboardSelection, _text: &str) -> Result<(), String> {
         Err("terminal backend does not support OSC 52 clipboard writes".to_owned())
+    }
+}
+
+/// Benchmark writer whose successful writes have crossed into an OS socket
+/// buffer. A drain thread prevents the synthetic peer from introducing
+/// artificial backpressure. This deliberately stops at the kernel-write
+/// boundary; terminal-emulator parsing and display are measured only by the
+/// physical key-to-photon rig.
+#[cfg(any(test, feature = "benchmarking"))]
+pub struct KernelTerminalWriter {
+    stream: UnixStream,
+    accepted_bytes: Arc<AtomicU64>,
+}
+
+#[cfg(any(test, feature = "benchmarking"))]
+#[derive(Clone)]
+pub struct KernelTerminalWriteProbe {
+    accepted_bytes: Arc<AtomicU64>,
+}
+
+#[cfg(any(test, feature = "benchmarking"))]
+impl KernelTerminalWriter {
+    pub fn open() -> io::Result<(Self, KernelTerminalWriteProbe)> {
+        let (stream, mut drain) = UnixStream::pair()?;
+        let accepted_bytes = Arc::new(AtomicU64::new(0));
+        let probe = KernelTerminalWriteProbe { accepted_bytes: Arc::clone(&accepted_bytes) };
+        let worker = thread::Builder::new().name("wren-terminal-benchmark-drain".to_owned()).spawn(move || {
+            // The peer stands in for an interactive terminal emulator. It
+            // only drains the socket and must stay responsive enough that the
+            // measured kernel-write boundary does not include synthetic peer
+            // starvation under host load.
+            let _ = qos_threads::set_current_thread(qos_threads::Qos::High);
+            let mut buffer = [0_u8; 64 * 1_024];
+            while let Ok(count) = drain.read(&mut buffer) {
+                if count == 0 {
+                    break;
+                }
+                std::hint::black_box(&buffer[..count]);
+            }
+        })?;
+        drop(worker);
+        Ok((Self { stream, accepted_bytes }, probe))
+    }
+}
+
+#[cfg(any(test, feature = "benchmarking"))]
+impl KernelTerminalWriteProbe {
+    #[must_use]
+    pub fn accepted_bytes(&self) -> u64 {
+        self.accepted_bytes.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(any(test, feature = "benchmarking"))]
+impl Write for KernelTerminalWriter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        std::hint::black_box(buffer);
+        let written = self.stream.write(buffer)?;
+        self.accepted_bytes.fetch_add(u64::try_from(written).unwrap_or(u64::MAX), Ordering::Relaxed);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -303,17 +377,18 @@ struct Renderer {
     raster_rows: Option<usize>,
     buffer: Vec<u8>,
     style_cache: StyleCache,
+    row_cache: TerminalRowCache,
 }
 
 impl Renderer {
     fn new() -> Self {
-        Self { raster_rows: None, buffer: Vec::with_capacity(64 * 1024), style_cache: StyleCache::default() }
+        Self { raster_rows: None, buffer: Vec::with_capacity(64 * 1024), style_cache: StyleCache::default(), row_cache: TerminalRowCache::default() }
     }
 
     fn submit(&mut self, writer: &mut impl Write, update: &TerminalUpdate) -> Result<(), TerminalError> {
         self.buffer.clear();
         self.buffer.extend_from_slice(SYNCHRONIZED_OUTPUT_BEGIN);
-        render_update(&mut self.buffer, update, &mut self.raster_rows, &mut self.style_cache)?;
+        render_update(&mut self.buffer, update, &mut self.raster_rows, &mut self.style_cache, &mut self.row_cache)?;
         self.buffer.extend_from_slice(SYNCHRONIZED_OUTPUT_END);
         writer.write_all(&self.buffer)?;
         writer.flush().map_err(|error| TerminalError::Render(error.to_string()))
@@ -339,9 +414,14 @@ fn cleanup_terminal(output: &mut impl Write) -> io::Result<()> {
     output.write_all(TERMINAL_MODES_OFF)
 }
 
-fn render_update(output: &mut impl Write, update: &TerminalUpdate, raster_rows: &mut Option<usize>, style_cache: &mut StyleCache) -> Result<(), TerminalError> {
+fn render_update(
+    output: &mut impl Write,
+    update: &TerminalUpdate,
+    raster_rows: &mut Option<usize>,
+    style_cache: &mut StyleCache,
+    row_cache: &mut TerminalRowCache,
+) -> Result<(), TerminalError> {
     let raster_rows_for_submit = update.raster_overlay.as_ref().map_or(*raster_rows, |overlay| overlay.as_ref().map(|overlay| overlay.rows));
-    let mut active_style = None;
     output.write_all(b"\x1b[?25l")?;
     if update.clear {
         output.write_all(b"\x1b[m\x1b[2J")?;
@@ -351,13 +431,7 @@ fn render_update(output: &mut impl Write, update: &TerminalUpdate, raster_rows: 
             continue;
         }
         write!(output, "\x1b[{};1H", row.saturating_add(1))?;
-        for cell in &cells.cells {
-            write_style_if_changed(output, cell.style, &mut active_style, style_cache)?;
-            output.write_all(cell.grapheme.as_bytes())?;
-        }
-        let clear_style = cells.cells.last().map_or_else(CellStyle::default, |cell| cell.style);
-        write_style_if_changed(output, clear_style, &mut active_style, style_cache)?;
-        output.write_all(b"\x1b[K")?;
+        write_terminal_row(output, cells, style_cache, row_cache)?;
     }
     if let Some(overlay) = &update.raster_overlay {
         match overlay {
@@ -367,6 +441,44 @@ fn render_update(output: &mut impl Write, update: &TerminalUpdate, raster_rows: 
         *raster_rows = overlay.as_ref().map(|overlay| overlay.rows);
     }
     write!(output, "\x1b[{};{}H\x1b[?25h", update.cursor.1.saturating_add(1), update.cursor.0.saturating_add(1))?;
+    Ok(())
+}
+
+struct CachedTerminalRow {
+    row: Weak<CellRow>,
+    bytes: Box<[u8]>,
+}
+
+type TerminalRowCache = HashMap<usize, CachedTerminalRow>;
+
+fn write_terminal_row(output: &mut impl Write, row: &Arc<CellRow>, style_cache: &mut StyleCache, row_cache: &mut TerminalRowCache) -> io::Result<()> {
+    let key = Arc::as_ptr(row) as usize;
+    if let Some(cached) = row_cache.get(&key)
+        && cached.row.as_ptr() == Arc::as_ptr(row)
+        && cached.row.strong_count() > 0
+    {
+        return output.write_all(&cached.bytes);
+    }
+
+    let mut bytes = Vec::with_capacity(row.cells.len().saturating_mul(2).max(32));
+    let mut active_style = None;
+    for cell in &row.cells {
+        write_style_if_changed(&mut bytes, cell.style, &mut active_style, style_cache)?;
+        bytes.write_all(cell.grapheme.as_bytes())?;
+    }
+    let clear_style = row.cells.last().map_or_else(CellStyle::default, |cell| cell.style);
+    write_style_if_changed(&mut bytes, clear_style, &mut active_style, style_cache)?;
+    bytes.write_all(b"\x1b[K")?;
+    output.write_all(&bytes)?;
+
+    const TERMINAL_ROW_CACHE_CAPACITY: usize = 2_048;
+    if row_cache.len() >= TERMINAL_ROW_CACHE_CAPACITY {
+        row_cache.retain(|_, cached| cached.row.strong_count() > 0);
+        if row_cache.len() >= TERMINAL_ROW_CACHE_CAPACITY {
+            row_cache.clear();
+        }
+    }
+    row_cache.insert(key, CachedTerminalRow { row: Arc::downgrade(row), bytes: bytes.into_boxed_slice() });
     Ok(())
 }
 
@@ -618,6 +730,43 @@ mod tests {
     }
 
     #[test]
+    fn retained_terminal_rows_reuse_encoding_without_surviving_arc_replacement() {
+        let style = CellStyle::rgb(wren_view::RgbColor::new(1, 2, 3), wren_view::RgbColor::new(4, 5, 6));
+        let mut row = Arc::new(CellRow { cells: vec![wren_view::Cell { grapheme: "a".into(), width: 1, style }] });
+        let mut raster_rows = None;
+        let mut styles = StyleCache::default();
+        let mut rows = TerminalRowCache::default();
+        let mut first = Vec::new();
+        render_update(&mut first, &TerminalUpdate { rows: vec![(0, Arc::clone(&row))], ..TerminalUpdate::default() }, &mut raster_rows, &mut styles, &mut rows)
+            .expect("first retained row");
+        let mut second = Vec::new();
+        render_update(
+            &mut second,
+            &TerminalUpdate { rows: vec![(0, Arc::clone(&row))], ..TerminalUpdate::default() },
+            &mut raster_rows,
+            &mut styles,
+            &mut rows,
+        )
+        .expect("cached retained row");
+        Arc::make_mut(&mut row).cells[0].grapheme = "b".into();
+        let mut replaced = Vec::new();
+        render_update(&mut replaced, &TerminalUpdate { rows: vec![(0, row)], ..TerminalUpdate::default() }, &mut raster_rows, &mut styles, &mut rows)
+            .expect("replaced retained row");
+        assert_eq!(first, second);
+        assert!(first.contains(&b'a'));
+        assert!(replaced.contains(&b'b'));
+        assert!(!replaced.contains(&b'a'));
+    }
+
+    #[test]
+    fn benchmark_terminal_completion_crosses_an_os_write_boundary() {
+        let (writer, probe) = KernelTerminalWriter::open().expect("kernel-backed terminal writer");
+        let mut terminal = TerminaBackend::new(writer);
+        terminal.submit(&TerminalUpdate { cursor: (2, 3), ..TerminalUpdate::default() }).expect("submit through OS socket");
+        assert!(probe.accepted_bytes() >= u64::try_from(SYNCHRONIZED_OUTPUT_BEGIN.len() + SYNCHRONIZED_OUTPUT_END.len()).expect("boundary byte count"));
+    }
+
+    #[test]
     fn osc52_copy_is_local_bounded_and_base64_encoded() {
         let mut output = Vec::new();
         {
@@ -729,8 +878,14 @@ mod tests {
     #[test]
     fn renderer_uses_typed_clear_and_cursor_sequences() {
         let mut output = Vec::new();
-        render_update(&mut output, &TerminalUpdate { clear: true, cursor: (4, 2), ..TerminalUpdate::default() }, &mut None, &mut StyleCache::default())
-            .expect("render");
+        render_update(
+            &mut output,
+            &TerminalUpdate { clear: true, cursor: (4, 2), ..TerminalUpdate::default() },
+            &mut None,
+            &mut StyleCache::default(),
+            &mut TerminalRowCache::default(),
+        )
+        .expect("render");
         assert_eq!(output, b"\x1b[?25l\x1b[m\x1b[2J\x1b[3;5H\x1b[?25h");
     }
 
@@ -770,8 +925,14 @@ mod tests {
             quads: std::sync::Arc::new(Vec::new()),
         });
         let mut output = Vec::new();
-        render_update(&mut output, &TerminalUpdate { raster_overlay: Some(Some(overlay)), ..TerminalUpdate::default() }, &mut None, &mut StyleCache::default())
-            .expect("render vector overlay");
+        render_update(
+            &mut output,
+            &TerminalUpdate { raster_overlay: Some(Some(overlay)), ..TerminalUpdate::default() },
+            &mut None,
+            &mut StyleCache::default(),
+            &mut TerminalRowCache::default(),
+        )
+        .expect("render vector overlay");
         assert!(output.windows(b"f=24,o=z,s=12,v=12".len()).any(|window| window == b"f=24,o=z,s=12,v=12"));
     }
 }

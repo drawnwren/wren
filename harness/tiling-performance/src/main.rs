@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use hdrhistogram::Histogram;
 use serde_json::{Value, json};
 use wren_benchmark_support::{
-    CommonArguments, bare_metal_declared, distribution, emit_report, histogram, isolated_child_report, pin_requested_cpu, require_bare_metal_cpu,
-    ten_percent_cut,
+    CommonArguments, SampleSeries, bare_metal_declared, distribution, emit_report, histogram, isolated_child_report_with_env, pin_requested_cpu,
+    require_bare_metal_cpu, ten_percent_cut,
 };
 use wren_tui::{TilingPerformanceReport, run_tiling_performance_probe};
 
@@ -70,12 +70,11 @@ const SCENARIO_GATES: [ScenarioGate; 4] = [
     },
 ];
 
-#[derive(Debug)]
 struct ScenarioMetrics {
-    desired: Histogram<u64>,
-    diff: Histogram<u64>,
-    terminal: Histogram<u64>,
-    full: Histogram<u64>,
+    desired: SampleSeries,
+    diff: SampleSeries,
+    terminal: SampleSeries,
+    full: SampleSeries,
     terminal_bytes: Histogram<u64>,
     terminal_patches: Histogram<u64>,
 }
@@ -83,10 +82,10 @@ struct ScenarioMetrics {
 impl ScenarioMetrics {
     fn new() -> Result<Self> {
         Ok(Self {
-            desired: histogram()?,
-            diff: histogram()?,
-            terminal: histogram()?,
-            full: histogram()?,
+            desired: SampleSeries::new()?,
+            diff: SampleSeries::new()?,
+            terminal: SampleSeries::new()?,
+            full: SampleSeries::new()?,
             terminal_bytes: histogram()?,
             terminal_patches: histogram()?,
         })
@@ -94,14 +93,26 @@ impl ScenarioMetrics {
 }
 
 fn isolate_probe(iterations: u64) -> Result<TilingPerformanceReport> {
-    let report: TilingPerformanceReport = isolated_child_report("--probe-child", iterations, "tiling performance probe")?;
-    anyhow::ensure!(report.schema == 1, "unsupported tiling probe schema");
+    let report: TilingPerformanceReport = isolated_child_report_with_env(
+        "--probe-child",
+        iterations,
+        "tiling performance probe",
+        &[("TERM_PROGRAM", "ghostty"), ("TERM_PROGRAM_VERSION", "benchmark-contract")],
+    )?;
+    anyhow::ensure!(report.schema == 2, "unsupported tiling probe schema");
     anyhow::ensure!(report.requested_iterations == iterations, "tiling probe iteration count changed");
+    validate_terminal_contract(report.terminal_program.as_deref(), &report.graphics_protocol)?;
     anyhow::ensure!(
         u64::try_from(report.samples.len()).unwrap_or(u64::MAX) == iterations.saturating_mul(SCENARIO_GATES.len() as u64),
         "tiling probe returned an incomplete sample set"
     );
     Ok(report)
+}
+
+fn validate_terminal_contract(terminal_program: Option<&str>, graphics_protocol: &str) -> Result<()> {
+    anyhow::ensure!(terminal_program == Some("ghostty"), "tiling probe child did not identify as Ghostty");
+    anyhow::ensure!(graphics_protocol == "kitty-graphics", "tiling probe did not report the production graphics protocol");
+    Ok(())
 }
 
 fn metrics(report: &TilingPerformanceReport) -> Result<BTreeMap<Box<str>, ScenarioMetrics>> {
@@ -118,11 +129,11 @@ fn metrics(report: &TilingPerformanceReport) -> Result<BTreeMap<Box<str>, Scenar
     Ok(metrics)
 }
 
-fn stage_report(histogram: &Histogram<u64>, baseline: StageBaseline) -> (Value, bool) {
+fn stage_report(samples: &SampleSeries, baseline: StageBaseline) -> (Value, bool) {
     let p99_gate_nanos = ten_percent_cut(baseline.p99_nanos);
     let maximum_gate_nanos = baseline.maximum_hard_gate.then(|| ten_percent_cut(baseline.maximum_nanos));
-    let observed_p99_nanos = histogram.value_at_quantile(0.99);
-    let observed_maximum_nanos = histogram.max();
+    let observed_p99_nanos = samples.value_at_quantile(0.99);
+    let observed_maximum_nanos = samples.maximum();
     let p99_passed = observed_p99_nanos < p99_gate_nanos;
     let maximum_passed = maximum_gate_nanos.map(|maximum_gate_nanos| observed_maximum_nanos < maximum_gate_nanos);
     let passed = p99_passed && maximum_passed.unwrap_or(true);
@@ -136,8 +147,9 @@ fn stage_report(histogram: &Histogram<u64>, baseline: StageBaseline) -> (Value, 
             "maximum_gate_nanos": maximum_gate_nanos,
             "p99_passed": p99_passed,
             "maximum_passed": maximum_passed,
+            "observed_maximum_nanos": observed_maximum_nanos,
             "passed": passed,
-            "distribution": distribution(histogram),
+            "distribution": distribution(samples),
         }),
         passed,
     )
@@ -195,7 +207,7 @@ fn main() -> Result<()> {
         && probe.published_frames == probe.setup_presentations.saturating_add(arguments.iterations.saturating_mul(4));
     let passed = scenarios_passed && presenter_passed;
     let report = json!({
-        "schema": 1,
+        "schema": 2,
         "workload": probe.workload,
         "requested_iterations": arguments.iterations,
         "unit": "nanoseconds",
@@ -218,7 +230,10 @@ fn main() -> Result<()> {
             "bare_metal_declared": bare_metal_declared(),
             "cpu_pinned": pinned,
             "fixed_workloads": true,
-            "render_path": "full_tui_app_penrose_grid_presenter_diff_termina_completion",
+            "render_path": "full_tui_app_penrose_grid_presenter_diff_termina_os_write_completion",
+            "terminal_program": probe.terminal_program,
+            "graphics_protocol": probe.graphics_protocol,
+            "terminal_write_boundary": probe.terminal_write_boundary,
             "gate_authoritative": arguments.gate,
         },
     });
@@ -248,5 +263,22 @@ mod tests {
             }
             assert!(scenario.full.maximum_hard_gate);
         }
+    }
+
+    #[test]
+    fn full_path_maximum_uses_the_exact_observation_not_the_hdr_bucket() {
+        let mut samples = SampleSeries::new().expect("sample series");
+        samples.record(1_898_500).expect("record exact sample");
+        let (report, passed) = stage_report(&samples, full_baseline(3_000_000, 2_200_000));
+        assert!(passed);
+        assert_eq!(report["observed_maximum_nanos"], 1_898_500);
+        assert_eq!(samples.maximum(), 1_898_500);
+    }
+
+    #[test]
+    fn tiling_rejects_missing_terminal_identity_or_wrong_graphics_protocol() {
+        assert!(validate_terminal_contract(Some("ghostty"), "kitty-graphics").is_ok());
+        assert!(validate_terminal_contract(None, "kitty-graphics").is_err());
+        assert!(validate_terminal_contract(Some("ghostty"), "sixel").is_err());
     }
 }

@@ -20,6 +20,7 @@ use ls_types::{CodeActionOrCommand, CodeActionResponse, CodeLens, Command as Lsp
 use merge3::{Merge3, MergeGroup};
 use parking_lot::Mutex as LocalMutex;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use wren_client_state::{ClientViewStateStore, DurableClientState};
 use wren_command::{CancellationToken, TaskContext, TaskFailure, TaskRunner};
 use wren_config::{CommandRegistry, WorkspaceTrust, executable_hash, parse_and_validate};
@@ -116,7 +117,6 @@ const HELP: &str = include_str!("help.txt");
 
 const MESSAGES_BUFFER_NAME: &str = "[Messages]";
 const GIT_HUNK_IDLE_PERIOD: Duration = Duration::from_millis(50);
-const LSP_START_IDLE_PERIOD: Duration = Duration::from_millis(750);
 const LSP_SEMANTIC_IDLE_PERIOD: Duration = Duration::from_millis(750);
 type PresenterBackend = TerminaBackend<std::io::Stdout>;
 
@@ -169,9 +169,8 @@ fn run_editor(cli: &Cli) -> Result<()> {
         if app.quit {
             break;
         }
-        if !std::mem::take(&mut app.foreground_frame_pending) {
-            needs_render |= poll_app_work(&mut app)?;
-        }
+        let foreground_frame = app.foreground_frame_pending;
+        needs_render |= poll_app_work_before_frame(&mut app)?;
         let now = Instant::now();
         if app.shows_startup_screen() && now >= next_startup_frame {
             while next_startup_frame <= now {
@@ -181,14 +180,26 @@ fn run_editor(cli: &Cli) -> Result<()> {
         } else if !app.shows_startup_screen() {
             next_startup_frame = now + STARTUP_ANIMATION_FRAME_PERIOD;
         }
+        // Cursor visibility is foreground state and must be synchronized
+        // before composing this frame. Provider demand is queued only after
+        // publication below, so background scheduling cannot extend the
+        // physical-input-to-frame critical path.
+        app.sync_viewports_to_cursors(layout.height);
         app.capture_debug_output();
         presenter.check_failure()?;
-        // Provider refinement is independently debounced from rendering. Poll
-        // its due time even while input is idle so Tree-sitter catches up after
-        // a typing burst without requiring another keypress.
-        app.schedule_provider_refreshes(layout.height);
         if !app.quit && needs_render {
             presenter.publish(desired_frame(&mut layout, &app))?;
+        }
+        // Provider refinement is independently debounced from rendering. It
+        // is submitted in this same event-loop turn, after the foreground
+        // frame is published, and is still polled while input is idle.
+        app.schedule_provider_refreshes_for_current_viewports(layout.height);
+        if foreground_frame {
+            // Startup was submitted when the buffer opened. Integrate a ready
+            // LSP immediately after publishing this input's desired frame so
+            // neither continuous typing nor the physical-input clock delays
+            // language-server availability.
+            let _ = app.poll_lsp();
         }
     }
     app.flush_wal()?;
@@ -263,7 +274,6 @@ const APP_POLL_PLUGINS: &[AppPollPlugin] = &[
     |app| Ok(app.poll_provider_results()),
     |app| Ok(app.poll_git_hunk_results()),
     |app| Ok(app.poll_grep_picker()),
-    |app| Ok(app.poll_lsp_start_due()),
     |app| Ok(app.poll_lsp()),
     App::poll_lsp_semantic_due,
     App::poll_terminal,
@@ -273,6 +283,16 @@ const APP_POLL_PLUGINS: &[AppPollPlugin] = &[
 
 fn poll_app_work(app: &mut App) -> Result<bool> {
     APP_POLL_PLUGINS.iter().try_fold(false, |changed, poll| Ok(changed | poll(app)?))
+}
+
+/// Keep the physical-input path separate from bulk/background completions.
+/// Background completions are integrated immediately after publication by the
+/// event loop, keeping this bounded physical-input interval single-purpose.
+fn poll_app_work_before_frame(app: &mut App) -> Result<bool> {
+    if std::mem::take(&mut app.foreground_frame_pending) {
+        return Ok(false);
+    }
+    poll_app_work(app)
 }
 
 fn coalesce_mouse_scroll_input(
@@ -312,9 +332,7 @@ fn desired_frame(layout: &mut ViewportLayout, app: &App) -> DesiredGrid {
     layout.set_theme(app.theme);
     layout.set_terminal_sidebar_visible(app.agent_sidebar_visible && !app.input_focus.is_terminal());
     if app.input_focus.is_terminal() {
-        let mut grid = app.desired_terminal_grid(layout);
-        grid.resolve_theme(app.theme);
-        return grid;
+        return app.desired_terminal_grid(layout);
     }
     let frame = app.active.editor.frame();
     layout.ensure_cursor_visible(&frame, 1);
@@ -332,9 +350,7 @@ fn desired_frame(layout: &mut ViewportLayout, app: &App) -> DesiredGrid {
     }
     prepare_realtime_view_updates(layout, app, &frames, &decorations, &line_decorations);
     prefetch_document_end(layout, app, &frames, &line_decorations);
-    let mut grid = apply_editor_overlays(layout, app, grid, prompt.is_none());
-    grid.resolve_theme(app.theme);
-    grid
+    apply_editor_overlays(layout, app, grid, prompt.is_none())
 }
 
 fn prepare_realtime_view_updates(
@@ -415,7 +431,7 @@ fn prefetch_editor_viewport(
     }
     if app.search_highlight {
         let search_end = text.byte_of_line(top_line.saturating_add(rows));
-        decorations.push(app.active.buffer_id, search_decorations(app, &app.active, start..search_end));
+        decorations.push_shared(app.active.buffer_id, search_decorations(app, &app.active, start..search_end));
     }
     if let Some(path) = app.active.document.presentation_path() {
         let mut spans = Vec::new();
@@ -465,9 +481,7 @@ fn desired_frame_profiled(layout: &mut ViewportLayout, app: &App) -> (DesiredGri
     layout.set_theme(app.theme);
     layout.set_terminal_sidebar_visible(app.agent_sidebar_visible && !app.input_focus.is_terminal());
     if app.input_focus.is_terminal() {
-        let mut grid = app.desired_terminal_grid(layout);
-        grid.resolve_theme(app.theme);
-        return (grid, timings);
+        return (app.desired_terminal_grid(layout), timings);
     }
     let frame = app.active.editor.frame();
     layout.ensure_cursor_visible(&frame, 1);
@@ -491,14 +505,13 @@ fn desired_frame_profiled(layout: &mut ViewportLayout, app: &App) -> (DesiredGri
     }
     prepare_realtime_view_updates(layout, app, &frames, &decorations, &line_decorations);
     prefetch_document_end(layout, app, &frames, &line_decorations);
-    let mut grid = apply_editor_overlays(layout, app, grid, prompt.is_none());
-    grid.resolve_theme(app.theme);
+    let grid = apply_editor_overlays(layout, app, grid, prompt.is_none());
     measure(7);
     timings.total = total_at.elapsed();
     (grid, timings)
 }
 
-fn buffer_frames(app: &App, active: wren_engine::EngineFrame) -> Vec<(BufferId, wren_engine::EngineFrame)> {
+fn buffer_frames(app: &App, active: wren_engine::EngineFrame) -> SmallVec<[(BufferId, wren_engine::EngineFrame); 4]> {
     std::iter::once((app.active.buffer_id, active)).chain(app.inactive.iter().map(|buffer| (buffer.buffer_id, buffer.editor.frame()))).collect()
 }
 
@@ -584,24 +597,48 @@ fn add_search_decorations(app: &App, decorations: &mut DecorationSetBuilder) {
         let visible_start = buffer.editor.text().byte_of_line(window.top_line);
         let visible_end = buffer.editor.text().byte_of_line(window.top_line.saturating_add(app.viewport_rows.max(1)));
         let spans = search_decorations(app, buffer, visible_start..visible_end);
-        decorations.push(window.buffer_id, spans);
+        decorations.push_shared(window.buffer_id, spans);
     });
 }
 
-fn search_decorations(app: &App, buffer: &BufferState, range: Range<usize>) -> Vec<DecorationSpan> {
-    buffer
-        .editor
-        .search_match_ranges(range, 4_096)
-        .into_iter()
-        .map(|range| {
-            let current = buffer.buffer_id == app.active.buffer_id && range.start == app.active.editor.primary_cursor();
-            DecorationSpan::new(
-                range,
-                CellStyle::themed(CatppuccinColor::Crust, if current { CatppuccinColor::Peach } else { CatppuccinColor::Yellow }),
-                3_000_000,
-            )
-        })
-        .collect()
+fn search_decorations(app: &App, buffer: &BufferState, range: Range<usize>) -> SharedDecorations {
+    let revision = buffer.editor.revision();
+    let search_generation = buffer.editor.search_generation();
+    let cursor = buffer.editor.primary_cursor();
+    let mut cache = app.search_decoration_cache.borrow_mut();
+    if let Some(index) = cache.iter().position(|cached| {
+        cached.buffer_id == buffer.buffer_id
+            && cached.revision == revision
+            && cached.search_generation == search_generation
+            && cached.cursor == cursor
+            && cached.range == range
+    }) {
+        let hit = cache.swap_remove(index);
+        let spans = Arc::clone(&hit.spans);
+        cache.push(hit);
+        return spans;
+    }
+    let spans = Arc::new(
+        buffer
+            .editor
+            .search_match_ranges(range.clone(), 4_096)
+            .into_iter()
+            .map(|range| {
+                let current = buffer.buffer_id == app.active.buffer_id && range.start == app.active.editor.primary_cursor();
+                DecorationSpan::new(
+                    range,
+                    CellStyle::themed(CatppuccinColor::Crust, if current { CatppuccinColor::Peach } else { CatppuccinColor::Yellow }),
+                    3_000_000,
+                )
+            })
+            .collect(),
+    );
+    cache.push(CachedSearchDecorations { buffer_id: buffer.buffer_id, revision, search_generation, cursor, range, spans: Arc::clone(&spans) });
+    const SEARCH_DECORATION_CACHE_CAPACITY: usize = 16;
+    if cache.len() > SEARCH_DECORATION_CACHE_CAPACITY {
+        cache.remove(0);
+    }
+    spans
 }
 
 fn add_git_decorations(buffer: &BufferState, lines: &mut Vec<LineDecoration>) {
@@ -693,7 +730,12 @@ fn add_selection_decoration(app: &App, decorations: &mut DecorationSetBuilder) {
 }
 
 fn apply_editor_overlays(layout: &mut ViewportLayout, app: &App, grid: DesiredGrid, show_status: bool) -> DesiredGrid {
-    let grid = if show_status { layout.apply_status_overlay(grid, &app.status_overlay()) } else { grid };
+    let grid = if show_status {
+        let status = app.status_overlay();
+        layout.apply_status_overlay(grid, &status)
+    } else {
+        grid
+    };
     let grid =
         if let Some(overlay) = app.ace_jump_overlay() { layout.apply_ace_jump_overlay(grid, &app.views, &app.active.editor.frame(), &overlay) } else { grid };
     let grid = if app.debug_ui_visible { layout.apply_debug_overlay(grid, &app.debug_overlay()) } else { grid };
@@ -1356,6 +1398,7 @@ struct App {
     provider_refresh_ranges: BTreeMap<DocumentId, Vec<Range<usize>>>,
     provider_pending_transactions: BTreeMap<DocumentId, Vec<Transaction>>,
     provider_resync_required: BTreeSet<DocumentId>,
+    provider_viewport_syntax: BTreeSet<DocumentId>,
     decorations: BTreeMap<BufferId, BufferDecorations>,
     semantic_decorations: BTreeMap<BufferId, BufferDecorations>,
     prompt: Option<Prompt>,
@@ -1367,6 +1410,8 @@ struct App {
     save_conflict: Option<SaveConflict>,
     message: String,
     debug_messages: Vec<(Severity, Box<str>)>,
+    status_overlays: RefCell<Vec<CachedStatusOverlay>>,
+    search_decoration_cache: RefCell<Vec<CachedSearchDecorations>>,
     tasks: TaskRunner,
     active_task: Option<CancellationToken>,
     next_task_id: u64,
@@ -1396,9 +1441,11 @@ struct App {
     snippet_stops: Vec<Range<usize>>,
     snippet_stop_index: usize,
     lsp_completion: Option<CompletionSession>,
+    lsp_worker: LspWorker,
     lsps: Vec<PersistentLsp>,
     lsp_job: Option<LspJob>,
-    lsp_start_due: Option<Instant>,
+    #[cfg(feature = "benchmarking")]
+    benchmark_lsp_server: Option<LanguageServerInvocation>,
     lsp_semantic_dirty: bool,
     pending_lsp_request: Option<PendingLspRequest>,
     leader_keys: Option<String>,
@@ -1434,6 +1481,33 @@ struct SaveConflict {
     base: Arc<str>,
     ours: Arc<str>,
     theirs: Arc<str>,
+}
+
+struct CachedStatusOverlay {
+    buffer_id: BufferId,
+    mode: Mode,
+    line: usize,
+    column: usize,
+    line_count: usize,
+    dirty: bool,
+    read_only: bool,
+    mixed_line_endings: bool,
+    diagnostic_count: usize,
+    theme: EditorTheme,
+    path: Option<PathBuf>,
+    display_name: Option<Box<str>>,
+    git_branch: Option<Box<str>>,
+    message: Box<str>,
+    overlay: Arc<StatusOverlay>,
+}
+
+struct CachedSearchDecorations {
+    buffer_id: BufferId,
+    revision: DocumentRevision,
+    search_generation: u64,
+    cursor: usize,
+    range: Range<usize>,
+    spans: SharedDecorations,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1617,12 +1691,23 @@ impl BufferDecorations {
         self.revision = revision;
     }
 
+    fn apply_provider_result(&mut self, revision: DocumentRevision, document_len: usize, ranges: &[Range<usize>], replacement: Vec<DecorationSpan>) {
+        if ranges.len() == 1 && ranges[0].start == 0 && ranges[0].end >= document_len {
+            *self = Self::new(revision, replacement);
+        } else if self.revision == revision {
+            self.state.replace_ranges(ranges, replacement);
+        } else {
+            *self = Self::new(revision, replacement);
+        }
+    }
+
     #[cfg(test)]
     fn replace_after_transaction(&mut self, transaction: &Transaction, revision: DocumentRevision, ranges: &[Range<usize>], replacement: Vec<DecorationSpan>) {
         self.state.advance(transaction);
         self.replace_ranges(revision, ranges, replacement);
     }
 
+    #[cfg(test)]
     fn replace_ranges(&mut self, revision: DocumentRevision, ranges: &[Range<usize>], replacement: Vec<DecorationSpan>) {
         self.state.replace_ranges(ranges, replacement);
         self.revision = revision;
@@ -1649,6 +1734,7 @@ impl BufferDecorations {
         self.prepare_visible_state(range, self.state_after(transaction));
     }
 
+    #[cfg(test)]
     fn prepare_replaced_visible(&self, transaction: &Transaction, ranges: &[Range<usize>], replacement: Vec<DecorationSpan>, range: Range<usize>) {
         let mut state = self.state_after(transaction);
         state.replace_ranges(ranges, replacement);

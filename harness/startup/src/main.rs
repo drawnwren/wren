@@ -18,15 +18,37 @@ use wren_client_state::{ClientViewStateStore, PublishedViewport};
 use wren_engine::EngineFrame;
 use wren_session::{SessionAuthority, SessionJournal};
 use wren_shmem::{SharedDocumentHeadReader, SharedDocumentHeadWriter};
+use wren_term::{KernelTerminalWriteProbe, KernelTerminalWriter, TerminaBackend, TerminalBackend};
 use wren_types::{
     ClientId, ConfigGeneration, DocumentHead, DocumentId, DocumentRevision, HeadValidation, PublishedViewportKey, ResumeViewState, SelRange, SelectionSet,
     SessionEpoch, SessionId, ViewId,
 };
-use wren_view::ViewportLayout;
+use wren_view::{DesiredGrid, TerminalUpdate, ViewportLayout, diff_into};
 
 const SCENARIO_A_P99_GATE_NANOS: u64 = ten_percent_cut(3_098_418);
 const SCENARIO_B1_P99_GATE_NANOS: u64 = ten_percent_cut(385_688);
 const VIEWPORT_BYTES: usize = 64 * 1024;
+
+struct InteractiveBoundary {
+    terminal: TerminaBackend<KernelTerminalWriter>,
+    writes: KernelTerminalWriteProbe,
+    update: TerminalUpdate,
+}
+
+impl InteractiveBoundary {
+    fn open() -> Result<Self> {
+        let (writer, writes) = KernelTerminalWriter::open()?;
+        Ok(Self { terminal: TerminaBackend::new(writer), writes, update: TerminalUpdate::default() })
+    }
+
+    fn complete(&mut self, grid: &DesiredGrid) -> Result<()> {
+        let bytes_before = self.writes.accepted_bytes();
+        diff_into(None, grid, &mut self.update);
+        self.terminal.submit(&self.update)?;
+        anyhow::ensure!(self.writes.accepted_bytes() > bytes_before, "interactive boundary completed without an accepted OS write");
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 struct Arguments {
@@ -61,6 +83,7 @@ impl Timings {
             "time_to_speculative_frame": percentiles(&self.speculative),
             "time_to_correct_frame": percentiles(&self.correct),
             "time_to_interactive": percentiles(&self.interactive),
+            "interactive_boundary": "correct grid serialized by Termina and accepted by an OS Unix-socket write; control has returned to the input-ready harness; excludes terminal-emulator parsing and display",
         })
     }
 }
@@ -172,6 +195,7 @@ fn scenario_a(iterations: u64, directory: &Path, text: &str, heads: &SharedDocum
     store.save_resume(&state)?;
     store.save_viewport(&published)?;
     let mut timings = Timings::new()?;
+    let mut interactive = InteractiveBoundary::open()?;
     for _ in 0..iterations {
         let started = Instant::now();
         let cached = store.load_viewport(ClientId::new(1), ViewId::new(1), DocumentId::new(1))?.context("scenario A published viewport")?;
@@ -182,6 +206,7 @@ fn scenario_a(iterations: u64, directory: &Path, text: &str, heads: &SharedDocum
         anyhow::ensure!(heads.validate(SessionEpoch::new(1), &state)? == HeadValidation::Correct, "scenario A published viewport was not head-valid");
         let correct = elapsed_nanos(started);
         black_box((speculative_grid.cursor, state.selections.primary));
+        interactive.complete(&speculative_grid)?;
         timings.record(speculative, correct, elapsed_nanos(started))?;
     }
     Ok(timings)
@@ -194,6 +219,7 @@ fn scenario_b1(iterations: u64, path: &Path, known_offset: u64, heads: &SharedDo
     black_box(warm);
     let state = resume_state();
     let mut timings = Timings::new()?;
+    let mut interactive = InteractiveBoundary::open()?;
     for _ in 0..iterations {
         let started = Instant::now();
         let bytes = read_at(&file, known_offset, VIEWPORT_BYTES)?;
@@ -202,8 +228,9 @@ fn scenario_b1(iterations: u64, path: &Path, known_offset: u64, heads: &SharedDo
         let grid = layout.desired_grid(&EngineFrame::new(text, 0));
         let speculative = elapsed_nanos(started);
         anyhow::ensure!(heads.validate(SessionEpoch::new(1), &state)? == HeadValidation::Correct, "scenario B1 frontier was not head-valid");
-        let _ = black_box(grid);
+        let _ = black_box(&grid);
         let correct = elapsed_nanos(started);
+        interactive.complete(&grid)?;
         timings.record(speculative, correct, elapsed_nanos(started))?;
     }
     Ok(timings)
@@ -211,6 +238,7 @@ fn scenario_b1(iterations: u64, path: &Path, known_offset: u64, heads: &SharedDo
 
 fn scenario_full_read(iterations: u64, path: &Path) -> Result<Timings> {
     let mut timings = Timings::new()?;
+    let mut interactive = InteractiveBoundary::open()?;
     for _ in 0..iterations {
         let started = Instant::now();
         let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
@@ -218,8 +246,9 @@ fn scenario_full_read(iterations: u64, path: &Path) -> Result<Timings> {
         let mut layout = ViewportLayout::new(120, 40);
         let grid = layout.desired_grid(&EngineFrame::new(text, 0));
         let speculative = elapsed_nanos(started);
-        let _ = black_box(grid);
+        let _ = black_box(&grid);
         let correct = elapsed_nanos(started);
+        interactive.complete(&grid)?;
         timings.record(speculative, correct, elapsed_nanos(started))?;
     }
     Ok(timings)
@@ -232,6 +261,7 @@ fn scenario_c(iterations: u64, directory: &Path, text: &str) -> Result<Timings> 
         authority.register_document(DocumentId::new(1), text, ClientId::new(1))?;
     }
     let mut timings = Timings::new()?;
+    let mut interactive = InteractiveBoundary::open()?;
     for _ in 0..iterations {
         let started = Instant::now();
         let authority = SessionAuthority::open(SessionJournal::in_directory(directory), session_id)?;
@@ -239,8 +269,9 @@ fn scenario_c(iterations: u64, directory: &Path, text: &str) -> Result<Timings> 
         let mut layout = ViewportLayout::new(120, 40);
         let grid = layout.desired_grid(&EngineFrame::new(document.text(), 0));
         let speculative = elapsed_nanos(started);
-        let _ = black_box(grid);
+        let _ = black_box(&grid);
         let correct = elapsed_nanos(started);
+        interactive.complete(&grid)?;
         timings.record(speculative, correct, elapsed_nanos(started))?;
     }
     Ok(timings)
@@ -263,7 +294,9 @@ fn probe(path: &Path) -> Result<()> {
     let bytes = fs::read(path).with_context(|| format!("probe read {}", path.display()))?;
     let text = String::from_utf8(bytes).context("probe file must be UTF-8")?;
     let mut layout = ViewportLayout::new(120, 40);
-    let _ = black_box(layout.desired_grid(&EngineFrame::new(text, 0)));
+    let grid = layout.desired_grid(&EngineFrame::new(text, 0));
+    let _ = black_box(&grid);
+    InteractiveBoundary::open()?.complete(&grid)?;
     Ok(())
 }
 
@@ -329,13 +362,14 @@ impl StartupGates {
 
 fn report(arguments: &Arguments, cpu_pinned: bool, metrics: &StartupMetrics, gates: StartupGates) -> Value {
     json!({
-        "schema": 2,
+        "schema": 3,
         "cpu_requested": arguments.common.cpu,
         "cpu_pinned": cpu_pinned,
         "runner_contract": {
             "bare_metal_declared": bare_metal_declared(),
             "gate_authoritative": arguments.common.gate,
             "kernel_cache_state_runner_controlled": true,
+            "interactive_boundary": "termina serialization plus successful OS Unix-socket write, excluding terminal-emulator parsing and display",
         },
         "scenario_a": {
             "contract": "warm session + warm published viewport + local head validation",
@@ -396,4 +430,26 @@ fn main() -> Result<()> {
         gates.enforce()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_boundary_requires_a_completed_os_write() {
+        let mut layout = ViewportLayout::new(40, 8);
+        let grid = layout.desired_grid(&EngineFrame::new("fn main() {}\n", 0));
+        InteractiveBoundary::open().expect("interactive boundary").complete(&grid).expect("accepted terminal write");
+    }
+
+    #[test]
+    fn startup_report_keeps_correct_and_interactive_timestamps_distinct() {
+        let mut timings = Timings::new().expect("timings");
+        timings.record(10, 20, 30).expect("record timestamps");
+        let report = timings.report();
+        assert_eq!(report["time_to_correct_frame"]["p50"], 20);
+        assert_eq!(report["time_to_interactive"]["p50"], 30);
+        assert!(report["interactive_boundary"].as_str().is_some_and(|boundary| boundary.contains("OS Unix-socket write")));
+    }
 }
