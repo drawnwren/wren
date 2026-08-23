@@ -7,46 +7,181 @@ pub(super) struct FormatterInvocation {
 }
 
 const FILE_ARGUMENT: &str = "$file";
+type JsonFactory = fn() -> serde_json::Value;
 
-#[derive(Deserialize)]
 pub(super) struct LanguageToolProfile {
-    languages: Vec<Box<str>>,
+    languages: &'static [&'static str],
     pub(super) server: Option<LanguageServerProfile>,
     formatter: Option<ToolProfile>,
     diagnostic: Option<ToolProfile>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy)]
 pub(super) struct LanguageServerProfile {
-    pub(super) program: Box<str>,
-    #[serde(default)]
-    pub(super) arguments: Vec<Box<str>>,
-    pub(super) language_id: Option<Box<str>>,
-    #[serde(default)]
-    pub(super) initialization_options: serde_json::Value,
-    #[serde(default)]
-    pub(super) settings: serde_json::Value,
+    pub(super) program: &'static str,
+    pub(super) arguments: &'static [&'static str],
+    pub(super) language_id: Option<&'static str>,
+    pub(super) initialization_options: JsonFactory,
+    pub(super) settings: JsonFactory,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy)]
 struct ToolProfile {
-    program: Box<str>,
-    #[serde(default)]
-    arguments: Vec<Box<str>>,
-    #[serde(default)]
+    program: &'static str,
+    arguments: &'static [&'static str],
     parent_directory: bool,
 }
 
 pub(super) fn language_tool_profile(language: &str) -> Option<&'static LanguageToolProfile> {
-    static PROFILES: std::sync::LazyLock<Vec<LanguageToolProfile>> =
-        std::sync::LazyLock::new(|| serde_json::from_str(include_str!("language-tools.json")).unwrap_or_default());
-    PROFILES.iter().find(|profile| profile.languages.iter().any(|candidate| candidate.as_ref() == language))
+    static PROFILES: [LanguageToolProfile; 10] = [
+        language_profile(
+            &["rust"],
+            Some(language_server("rust-analyzer", &[], None, null_json, rust_settings)),
+            Some(tool("rustfmt", &["--emit=stdout"], false)),
+            Some(tool("cargo", &["clippy", "--quiet", "--message-format=short"], false)),
+        ),
+        language_profile(
+            &["javascript", "typescript", "tsx"],
+            Some(language_server("pnpm", &["exec", "typescript-language-server", "--stdio"], None, typescript_initialization_options, typescript_settings)),
+            None,
+            Some(tool("pnpm", &["exec", "tsc", "--noEmit", "--pretty", "false"], false)),
+        ),
+        language_profile(
+            &["python"],
+            Some(language_server("basedpyright-langserver", &["--stdio"], None, null_json, python_settings)),
+            Some(tool("ruff", &["format", "--stdin-filename", FILE_ARGUMENT, "-"], false)),
+            Some(tool("ruff", &["check", "--output-format=concise", FILE_ARGUMENT], false)),
+        ),
+        language_profile(
+            &["go"],
+            Some(language_server("gopls", &[], None, null_json, null_json)),
+            Some(tool("gofmt", &[], false)),
+            Some(tool("go", &["vet", "./..."], false)),
+        ),
+        language_profile(
+            &["hcl"],
+            Some(language_server("terraform-ls", &["serve"], Some("terraform"), null_json, null_json)),
+            Some(tool("tofu", &["fmt", "-"], false)),
+            Some(tool("tofu", &["validate", "-no-color"], true)),
+        ),
+        language_profile(
+            &["nix"],
+            Some(language_server("nixd", &[], None, null_json, nix_settings)),
+            Some(tool("nixfmt", &[], false)),
+            Some(tool("nix-instantiate", &["--parse", FILE_ARGUMENT], false)),
+        ),
+        language_profile(
+            &["haskell"],
+            Some(language_server("haskell-language-server-wrapper", &["--lsp"], None, null_json, haskell_settings)),
+            Some(tool("fourmolu", &["--stdin-input-file", FILE_ARGUMENT], false)),
+            Some(tool("ghc", &["-fno-code", FILE_ARGUMENT], false)),
+        ),
+        language_profile(
+            &["lua"],
+            Some(language_server("lua-language-server", &[], None, null_json, lua_settings)),
+            None,
+            Some(tool("luac", &["-p", FILE_ARGUMENT], false)),
+        ),
+        language_profile(
+            &["bash"],
+            Some(language_server("bash-language-server", &["start"], Some("shellscript"), null_json, null_json)),
+            None,
+            Some(tool("bash", &["-n", FILE_ARGUMENT], false)),
+        ),
+        language_profile(
+            &["c", "cpp"],
+            Some(language_server("clangd", &[], None, null_json, null_json)),
+            None,
+            Some(tool("clang++", &["-fsyntax-only", FILE_ARGUMENT], false)),
+        ),
+    ];
+    PROFILES.iter().find(|profile| profile.languages.contains(&language))
+}
+
+fn null_json() -> serde_json::Value {
+    serde_json::Value::Null
+}
+
+fn rust_settings() -> serde_json::Value {
+    serde_json::json!({"rust-analyzer": {"check": {"command": "clippy"}}})
+}
+
+fn typescript_initialization_options() -> serde_json::Value {
+    serde_json::json!({"jsx": {"enabled": true}})
+}
+
+fn typescript_settings() -> serde_json::Value {
+    serde_json::json!({
+        "typescript": {
+            "suggestionActions": {"enabled": true},
+            "updateImportsOnFileMove": {"enabled": "always"}
+        },
+        "javascript": {"updateImportsOnFileMove": {"enabled": "always"}}
+    })
+}
+
+fn python_settings() -> serde_json::Value {
+    serde_json::json!({
+        "python": {"pythonPath": null},
+        "basedpyright": {"analysis": {
+            "autoSearchPaths": true,
+            "useLibraryCodeForTypes": true,
+            "diagnosticMode": "workspace",
+            "inlayHints": {
+                "variableTypes": true,
+                "callArgumentNames": true,
+                "functionReturnTypes": true,
+                "parameterNames": true
+            }
+        }}
+    })
+}
+
+fn nix_settings() -> serde_json::Value {
+    serde_json::json!({"nixd": {"nixpkgs": {"expr": null}, "formatting": {"command": ["nixfmt"]}}})
+}
+
+fn haskell_settings() -> serde_json::Value {
+    serde_json::json!({"haskell": {
+        "plugin": {
+            "hlint": {"diagnosticsOn": true, "codeActionsOn": true},
+            "fourmolu": {"config": {"external": true}}
+        },
+        "formattingProvider": "fourmolu"
+    }})
+}
+
+fn lua_settings() -> serde_json::Value {
+    serde_json::json!({"Lua": {"runtime": {"version": "LuaJIT"}, "workspace": {"checkThirdParty": false}}})
+}
+
+const fn language_profile(
+    languages: &'static [&'static str],
+    server: Option<LanguageServerProfile>,
+    formatter: Option<ToolProfile>,
+    diagnostic: Option<ToolProfile>,
+) -> LanguageToolProfile {
+    LanguageToolProfile { languages, server, formatter, diagnostic }
+}
+
+const fn language_server(
+    program: &'static str,
+    arguments: &'static [&'static str],
+    language_id: Option<&'static str>,
+    initialization_options: JsonFactory,
+    settings: JsonFactory,
+) -> LanguageServerProfile {
+    LanguageServerProfile { program, arguments, language_id, initialization_options, settings }
+}
+
+const fn tool(program: &'static str, arguments: &'static [&'static str], parent_directory: bool) -> ToolProfile {
+    ToolProfile { program, arguments, parent_directory }
 }
 
 impl ToolProfile {
     fn arguments(&self, path: &Path) -> Vec<String> {
         let file = path.to_string_lossy();
-        self.arguments.iter().map(|argument| if argument.as_ref() == FILE_ARGUMENT { file.as_ref() } else { argument }).map(str::to_owned).collect()
+        self.arguments.iter().map(|argument| if *argument == FILE_ARGUMENT { file.as_ref() } else { *argument }).map(str::to_owned).collect()
     }
 }
 

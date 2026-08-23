@@ -374,7 +374,6 @@ impl<W: Write> TerminalBackend for TerminaBackend<W> {
 }
 
 struct Renderer {
-    raster_rows: Option<usize>,
     buffer: Vec<u8>,
     style_cache: StyleCache,
     row_cache: TerminalRowCache,
@@ -382,13 +381,13 @@ struct Renderer {
 
 impl Renderer {
     fn new() -> Self {
-        Self { raster_rows: None, buffer: Vec::with_capacity(64 * 1024), style_cache: StyleCache::default(), row_cache: TerminalRowCache::default() }
+        Self { buffer: Vec::with_capacity(64 * 1024), style_cache: StyleCache::default(), row_cache: TerminalRowCache::default() }
     }
 
     fn submit(&mut self, writer: &mut impl Write, update: &TerminalUpdate) -> Result<(), TerminalError> {
         self.buffer.clear();
         self.buffer.extend_from_slice(SYNCHRONIZED_OUTPUT_BEGIN);
-        render_update(&mut self.buffer, update, &mut self.raster_rows, &mut self.style_cache, &mut self.row_cache)?;
+        render_update(&mut self.buffer, update, &mut self.style_cache, &mut self.row_cache)?;
         self.buffer.extend_from_slice(SYNCHRONIZED_OUTPUT_END);
         writer.write_all(&self.buffer)?;
         writer.flush().map_err(|error| TerminalError::Render(error.to_string()))
@@ -417,19 +416,14 @@ fn cleanup_terminal(output: &mut impl Write) -> io::Result<()> {
 fn render_update(
     output: &mut impl Write,
     update: &TerminalUpdate,
-    raster_rows: &mut Option<usize>,
     style_cache: &mut StyleCache,
     row_cache: &mut TerminalRowCache,
 ) -> Result<(), TerminalError> {
-    let raster_rows_for_submit = update.raster_overlay.as_ref().map_or(*raster_rows, |overlay| overlay.as_ref().map(|overlay| overlay.rows));
     output.write_all(b"\x1b[?25l")?;
     if update.clear {
         output.write_all(b"\x1b[m\x1b[2J")?;
     }
     for (row, cells) in &update.rows {
-        if raster_rows_for_submit.is_some_and(|raster_rows| *row < raster_rows) {
-            continue;
-        }
         write!(output, "\x1b[{};1H", row.saturating_add(1))?;
         write_terminal_row(output, cells, style_cache, row_cache)?;
     }
@@ -438,7 +432,6 @@ fn render_update(
             Some(overlay) => write_kitty_raster_overlay(output, overlay)?,
             None => write!(output, "\x1b_Ga=d,d=I,i={KITTY_RASTER_IMAGE_ID},q=2\x1b\\")?,
         }
-        *raster_rows = overlay.as_ref().map(|overlay| overlay.rows);
     }
     write!(output, "\x1b[{};{}H\x1b[?25h", update.cursor.1.saturating_add(1), update.cursor.0.saturating_add(1))?;
     Ok(())
@@ -733,24 +726,17 @@ mod tests {
     fn retained_terminal_rows_reuse_encoding_without_surviving_arc_replacement() {
         let style = CellStyle::rgb(wren_view::RgbColor::new(1, 2, 3), wren_view::RgbColor::new(4, 5, 6));
         let mut row = Arc::new(CellRow { cells: vec![wren_view::Cell { grapheme: "a".into(), width: 1, style }] });
-        let mut raster_rows = None;
         let mut styles = StyleCache::default();
         let mut rows = TerminalRowCache::default();
         let mut first = Vec::new();
-        render_update(&mut first, &TerminalUpdate { rows: vec![(0, Arc::clone(&row))], ..TerminalUpdate::default() }, &mut raster_rows, &mut styles, &mut rows)
+        render_update(&mut first, &TerminalUpdate { rows: vec![(0, Arc::clone(&row))], ..TerminalUpdate::default() }, &mut styles, &mut rows)
             .expect("first retained row");
         let mut second = Vec::new();
-        render_update(
-            &mut second,
-            &TerminalUpdate { rows: vec![(0, Arc::clone(&row))], ..TerminalUpdate::default() },
-            &mut raster_rows,
-            &mut styles,
-            &mut rows,
-        )
-        .expect("cached retained row");
+        render_update(&mut second, &TerminalUpdate { rows: vec![(0, Arc::clone(&row))], ..TerminalUpdate::default() }, &mut styles, &mut rows)
+            .expect("cached retained row");
         Arc::make_mut(&mut row).cells[0].grapheme = "b".into();
         let mut replaced = Vec::new();
-        render_update(&mut replaced, &TerminalUpdate { rows: vec![(0, row)], ..TerminalUpdate::default() }, &mut raster_rows, &mut styles, &mut rows)
+        render_update(&mut replaced, &TerminalUpdate { rows: vec![(0, row)], ..TerminalUpdate::default() }, &mut styles, &mut rows)
             .expect("replaced retained row");
         assert_eq!(first, second);
         assert!(first.contains(&b'a'));
@@ -881,7 +867,6 @@ mod tests {
         render_update(
             &mut output,
             &TerminalUpdate { clear: true, cursor: (4, 2), ..TerminalUpdate::default() },
-            &mut None,
             &mut StyleCache::default(),
             &mut TerminalRowCache::default(),
         )
@@ -928,11 +913,42 @@ mod tests {
         render_update(
             &mut output,
             &TerminalUpdate { raster_overlay: Some(Some(overlay)), ..TerminalUpdate::default() },
-            &mut None,
             &mut StyleCache::default(),
             &mut TerminalRowCache::default(),
         )
         .expect("render vector overlay");
         assert!(output.windows(b"f=24,o=z,s=12,v=12".len()).any(|window| window == b"f=24,o=z,s=12,v=12"));
+    }
+
+    #[test]
+    fn negative_z_raster_does_not_suppress_terminal_text() {
+        let overlay = std::sync::Arc::new(wren_view::RasterOverlay {
+            frame_id: 3,
+            width: 6,
+            height: 12,
+            columns: 1,
+            rows: 1,
+            background: wren_view::RgbColor::new(10, 20, 30),
+            quads: std::sync::Arc::new(Vec::new()),
+        });
+        let row = Arc::new(CellRow {
+            cells: vec![wren_view::Cell {
+                grapheme: "A".into(),
+                width: 1,
+                style: CellStyle::rgb(wren_view::RgbColor::new(220, 220, 220), wren_view::RgbColor::new(10, 20, 30)),
+            }],
+        });
+        let mut output = Vec::new();
+        render_update(
+            &mut output,
+            &TerminalUpdate { rows: vec![(0, row)], raster_overlay: Some(Some(overlay)), ..TerminalUpdate::default() },
+            &mut StyleCache::default(),
+            &mut TerminalRowCache::default(),
+        )
+        .expect("render text over vector overlay");
+
+        let text = output.iter().position(|byte| *byte == b'A').expect("foreground text");
+        let raster = output.windows(b"z=-1".len()).position(|window| window == b"z=-1").expect("negative z-index raster");
+        assert!(text < raster, "terminal text and its negative-z backing raster must share the synchronized update");
     }
 }

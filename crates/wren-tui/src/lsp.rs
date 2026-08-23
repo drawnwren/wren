@@ -34,14 +34,46 @@ pub(super) fn spawn_lsp_client(
         16 * 1024 * 1024,
     );
     let mut client = LspClient::spawn(&spec, true, 16 * 1024 * 1024)?;
-    let capabilities = serde_json::from_str(include_str!("lsp-capabilities.json"))?;
-    let initialize = client.initialize_with_options(&file_uri(root), capabilities, server.initialization_options.clone())?;
+    let initialize = client.initialize_with_options(&file_uri(root), client_capabilities(), server.initialization_options.clone())?;
     if !server.settings.is_null() {
         client.notify("workspace/didChangeConfiguration", serde_json::json!({"settings": server.settings}))?;
     }
     let uri = file_uri(path);
     client.did_open(&uri, &server.language_id, i64::try_from(revision.get()).unwrap_or(i64::MAX), text)?;
     Ok((client, uri, lsp_capabilities(&initialize)))
+}
+
+fn client_capabilities() -> serde_json::Value {
+    serde_json::json!({
+        "workspace": {"workspaceFolders": true},
+        "textDocument": {
+            "hover": {"contentFormat": ["markdown", "plaintext"]},
+            "signatureHelp": {"signatureInformation": {"documentationFormat": ["markdown", "plaintext"]}},
+            "completion": {"completionItem": {
+                "snippetSupport": true,
+                "documentationFormat": ["markdown", "plaintext"]
+            }},
+            "publishDiagnostics": {"relatedInformation": true},
+            "codeAction": {"dynamicRegistration": true},
+            "rename": {"prepareSupport": true},
+            "semanticTokens": {
+                "dynamicRegistration": true,
+                "requests": {"range": false, "full": true},
+                "tokenTypes": [
+                    "namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property",
+                    "enumMember", "event", "function", "method", "macro", "keyword", "modifier", "comment", "string", "number", "regexp",
+                    "operator", "decorator"
+                ],
+                "tokenModifiers": [
+                    "declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification", "documentation",
+                    "defaultLibrary"
+                ],
+                "formats": ["relative"],
+                "overlappingTokenSupport": false,
+                "multilineTokenSupport": false
+            }
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,9 +199,9 @@ pub(super) fn language_server_invocation(path: Option<&Path>) -> Option<Language
         "ts" | "mts" | "cts" => "typescript",
         "tsx" => "typescriptreact",
         "jsx" => "javascriptreact",
-        _ => profile.language_id.as_deref().unwrap_or(language),
+        _ => profile.language_id.unwrap_or(language),
     };
-    let mut settings = profile.settings.clone();
+    let mut settings = (profile.settings)();
     match language {
         "python" => settings["python"]["pythonPath"] = python_interpreter(path).map_or(serde_json::Value::Null, serde_json::Value::String),
         "nix" => {
@@ -184,7 +216,7 @@ pub(super) fn language_server_invocation(path: Option<&Path>) -> Option<Language
         program: profile.program.to_string(),
         arguments: profile.arguments.iter().map(ToString::to_string).collect(),
         language_id: language_id.to_owned(),
-        initialization_options: profile.initialization_options.clone(),
+        initialization_options: (profile.initialization_options)(),
         settings,
     }
     .into()

@@ -192,7 +192,7 @@ fn real_terminal_large_rust_file_opens_navigates_and_edits_responsively() {
 
     let edit_at = Instant::now();
     session.send_input(b"iX\x1b").expect("edit the large Rust final line");
-    wait_for_screen(&mut session, "large Rust edited final line", |screen| screen.contains("[+]") && screen.lines().any(|line| line.contains("140X")));
+    wait_for_screen(&mut session, "large Rust edited final line", |screen| screen.contains("[+]") && screen.lines().any(|line| line.starts_with("01 X")));
     let edit_elapsed = edit_at.elapsed();
     assert!(edit_elapsed < Duration::from_millis(250), "large Rust executable edit took {edit_elapsed:?}");
 

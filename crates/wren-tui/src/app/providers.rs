@@ -593,9 +593,3 @@ fn changed_syntax_targets(text: &FrameText, transactions: &[Transaction]) -> Vec
     merge_ranges(&mut targets);
     targets
 }
-
-fn viewport_top_with_margin(top_line: usize, cursor_line: usize, viewport_height: usize, margin: usize) -> usize {
-    let minimum = cursor_line.saturating_add(margin).saturating_add(1).saturating_sub(viewport_height);
-    let maximum = cursor_line.saturating_sub(margin).max(minimum);
-    top_line.clamp(minimum, maximum)
-}

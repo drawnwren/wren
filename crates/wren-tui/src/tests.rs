@@ -1986,6 +1986,26 @@ fn slash_search_is_incremental_highlighted_repeatable_and_cancelable() {
     assert_eq!(app.active.editor.primary_cursor(), 5);
 }
 
+#[test]
+fn incremental_search_highlights_a_match_after_a_large_viewport_jump() {
+    let mut app = app_with_text(include_str!("../../wren-engine/src/editor.rs"));
+    app.resize_terminal(10, 120);
+    app.test_key(terminal_character('/'));
+    type_prompt(&mut app, "line_");
+
+    assert!(app.active.editor.primary_cursor() > app.active.editor.text().byte_of_line(app.viewport_rows));
+    let mut layout = dotfile_layout(120, 10);
+    let frame = desired_frame(&mut layout, &app);
+    assert!(grid_text(&frame).contains("line_"), "incremental search must reveal the distant match");
+    assert!(frame.rows.iter().flat_map(|row| &row.cells).any(|cell| {
+        cell.grapheme.as_str() == "l"
+            && matches!(
+                cell.style.background,
+                Some(CellColor::Rgb(color)) if color == app.theme.color(CatppuccinColor::Peach)
+            )
+    }));
+}
+
 fn assert_forward_search(app: &mut App) {
     app.test_key(terminal_character('/'));
     type_prompt(app, "h.t");

@@ -338,8 +338,9 @@ fn desired_frame(layout: &mut ViewportLayout, app: &App) -> DesiredGrid {
     layout.ensure_cursor_visible(&frame, 1);
     let frames = buffer_frames(app, frame);
     let prompt = prompt_text(app);
-    let mut decorations = syntax_decorations(app);
-    add_search_decorations(app, &mut decorations);
+    let viewports = decoration_viewports(app);
+    let mut decorations = syntax_decorations(app, &viewports);
+    add_search_decorations(app, &viewports, &mut decorations);
     let line_decorations = add_buffer_decorations(app, &mut decorations);
     add_selection_decoration(app, &mut decorations);
     let decoration_layers = decorations.finish();
@@ -487,10 +488,11 @@ fn desired_frame_profiled(layout: &mut ViewportLayout, app: &App) -> (DesiredGri
     layout.ensure_cursor_visible(&frame, 1);
     let frames = buffer_frames(app, frame);
     let prompt = prompt_text(app);
+    let viewports = decoration_viewports(app);
     measure(0);
-    let mut decorations = syntax_decorations(app);
+    let mut decorations = syntax_decorations(app, &viewports);
     measure(1);
-    add_search_decorations(app, &mut decorations);
+    add_search_decorations(app, &viewports, &mut decorations);
     measure(2);
     let line_decorations = add_buffer_decorations(app, &mut decorations);
     measure(3);
@@ -556,11 +558,42 @@ impl DecorationSetBuilder {
     }
 }
 
-fn syntax_decorations(app: &App) -> DecorationSetBuilder {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecorationViewport {
+    buffer_id: BufferId,
+    syntax_range: Range<usize>,
+    search_range: Range<usize>,
+}
+
+fn decoration_viewports(app: &App) -> SmallVec<[DecorationViewport; 4]> {
+    let viewport_rows = app.viewport_rows.max(1);
+    let mut viewports = SmallVec::<[DecorationViewport; 4]>::new();
+    app.views.visit_windows(|window| {
+        let Some(buffer) = app.buffer(window.buffer_id) else {
+            return;
+        };
+        let top_line = effective_viewport_top(buffer, window.top_line, viewport_rows);
+        let start = buffer.editor.text().byte_of_line(top_line);
+        let search_end = buffer.editor.text().byte_of_line(top_line.saturating_add(viewport_rows)).max(start);
+        let syntax_end = buffer.editor.text().byte_of_line(top_line.saturating_add(viewport_rows).saturating_add(1)).max(search_end);
+        if let Some(viewport) = viewports.iter_mut().find(|viewport| viewport.buffer_id == window.buffer_id) {
+            viewport.syntax_range = viewport.syntax_range.start.min(start)..viewport.syntax_range.end.max(syntax_end);
+            viewport.search_range = viewport.search_range.start.min(start)..viewport.search_range.end.max(search_end);
+        } else {
+            viewports.push(DecorationViewport { buffer_id: window.buffer_id, syntax_range: start..syntax_end, search_range: start..search_end });
+        }
+    });
+    viewports
+}
+
+fn syntax_decorations(app: &App, viewports: &[DecorationViewport]) -> DecorationSetBuilder {
     let mut decorations = DecorationSetBuilder::default();
     for (buffer_id, state) in app.decorations.iter().chain(&app.semantic_decorations) {
         if let Some(spans) = app.buffer(*buffer_id).and_then(|buffer| {
-            (buffer.editor.revision() == state.revision).then(|| visible_byte_range(app, *buffer_id)).flatten().map(|range| state.spans_in_shared(range))
+            (buffer.editor.revision() == state.revision)
+                .then(|| viewports.iter().find(|viewport| viewport.buffer_id == *buffer_id))
+                .flatten()
+                .map(|viewport| state.spans_in_shared(viewport.syntax_range.clone()))
         }) {
             decorations.push_shared(*buffer_id, spans);
         }
@@ -568,37 +601,39 @@ fn syntax_decorations(app: &App) -> DecorationSetBuilder {
     decorations
 }
 
+#[cfg(test)]
 fn visible_byte_range(app: &App, buffer_id: BufferId) -> Option<Range<usize>> {
-    let buffer = app.buffer(buffer_id)?;
-    let viewport_rows = app.viewport_rows.max(1);
-    let mut visible: Option<Range<usize>> = None;
-    app.views.visit_windows(|window| {
-        if window.buffer_id == buffer_id {
-            let start = buffer.editor.text().byte_of_line(window.top_line);
-            let end = buffer.editor.text().byte_of_line(window.top_line.saturating_add(viewport_rows).saturating_add(1)).max(start);
-            visible = Some(visible.take().map_or(start..end, |previous| previous.start.min(start)..previous.end.max(end)));
-        }
-    });
-    visible
+    decoration_viewports(app).into_iter().find(|viewport| viewport.buffer_id == buffer_id).map(|viewport| viewport.syntax_range)
 }
 
-fn add_search_decorations(app: &App, decorations: &mut DecorationSetBuilder) {
+fn effective_viewport_top(buffer: &BufferState, top_line: usize, viewport_height: usize) -> usize {
+    let viewport_height = viewport_height.max(1);
+    let cursor_line = buffer.editor.text().line_of_byte(buffer.editor.primary_cursor());
+    let margin = 3.min(viewport_height.saturating_sub(1) / 2);
+    viewport_top_with_margin(top_line, cursor_line, viewport_height, margin)
+}
+
+fn viewport_top_with_margin(top_line: usize, cursor_line: usize, viewport_height: usize, margin: usize) -> usize {
+    let minimum = cursor_line.saturating_add(margin).saturating_add(1).saturating_sub(viewport_height);
+    let maximum = cursor_line.saturating_sub(margin).max(minimum);
+    top_line.clamp(minimum, maximum)
+}
+
+fn add_search_decorations(app: &App, viewports: &[DecorationViewport], decorations: &mut DecorationSetBuilder) {
     if !app.search_highlight {
         return;
     }
     let previewing = app.prompt.as_ref().is_some_and(|prompt| prompt.kind.is_search());
-    app.views.visit_windows(|window| {
-        if previewing && window.buffer_id != app.active.buffer_id {
-            return;
+    for viewport in viewports {
+        if previewing && viewport.buffer_id != app.active.buffer_id {
+            continue;
         }
-        let Some(buffer) = app.buffer(window.buffer_id) else {
-            return;
+        let Some(buffer) = app.buffer(viewport.buffer_id) else {
+            continue;
         };
-        let visible_start = buffer.editor.text().byte_of_line(window.top_line);
-        let visible_end = buffer.editor.text().byte_of_line(window.top_line.saturating_add(app.viewport_rows.max(1)));
-        let spans = search_decorations(app, buffer, visible_start..visible_end);
-        decorations.push_shared(window.buffer_id, spans);
-    });
+        let spans = search_decorations(app, buffer, viewport.search_range.clone());
+        decorations.push_shared(viewport.buffer_id, spans);
+    }
 }
 
 fn search_decorations(app: &App, buffer: &BufferState, range: Range<usize>) -> SharedDecorations {

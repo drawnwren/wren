@@ -1043,7 +1043,7 @@ impl ViewportLayout {
         pane.color_column = self.color_column;
         pane.theme = self.theme;
         pane.ensure_cursor_visible(frame, 0);
-        let gutter = if pane.line_numbers { pane.number_width.min(pane.width.saturating_sub(1)) } else { 0 };
+        let gutter = pane.editor_gutter(pane.width);
         let content_width = pane.width.saturating_sub(gutter).max(1);
         let local_column = column.saturating_sub(rectangle.column).saturating_sub(gutter);
         let local_row = row.saturating_sub(rectangle.row);
@@ -1404,7 +1404,8 @@ impl ViewportLayout {
 
     fn cached_line_rows(&mut self, request: EditorRenderRequest<'_>, line: usize, remaining: usize, decoration_indices: Option<&[usize]>) -> Vec<Arc<CellRow>> {
         let Range { start, end } = logical_line_range(&request.frame.text, line);
-        let content_width = self.width.saturating_sub(self.editor_gutter(self.width)).max(1);
+        let gutter = self.editor_gutter(self.width);
+        let content_width = self.width.saturating_sub(gutter).max(1);
         let row_count = frame_visual_line_rows_bounded(&request.frame.text, start..end, content_width, self.tab_width, remaining);
         let cursor_line = request.frame.text.line_of_byte(request.frame.cursor_byte);
         let key = (line, self.relative_numbers.then_some(cursor_line));
@@ -1431,7 +1432,7 @@ impl ViewportLayout {
         );
         if self.relative_numbers && !exact {
             for row in &mut rows {
-                replace_line_number(Arc::make_mut(row), line, cursor_line, self.number_width, true, request.line_decorations, self.theme);
+                replace_line_number(Arc::make_mut(row), line, cursor_line, gutter, true, request.line_decorations, self.theme);
             }
         }
         if row_count <= remaining && !exact {
@@ -3016,11 +3017,11 @@ fn line_number_prefix(logical_line: Option<usize>, cursor_line: usize, width: us
             }
         }
         let field = width.saturating_sub(1);
-        let padding = field.saturating_sub(digits);
-        for (offset, digit) in reversed[..digits].iter().rev().copied().enumerate() {
-            if let Some(target) = cells.get_mut(padding.saturating_add(offset)) {
-                target.grapheme = single_byte_grapheme(digit);
-            }
+        let visible_digits = digits.min(field);
+        let hidden_digits = digits.saturating_sub(visible_digits);
+        let padding = field.saturating_sub(visible_digits);
+        for (offset, digit) in reversed[..digits].iter().rev().copied().skip(hidden_digits).enumerate() {
+            cells[padding + offset].grapheme = single_byte_grapheme(digit);
         }
     }
     CellRow { cells }
@@ -3445,14 +3446,13 @@ pub fn diff_into(previous: Option<&DesiredGrid>, desired: &DesiredGrid, update: 
     // the desired backing rows themselves are unchanged.
     let raster_restored = previous.is_some_and(|old| old.raster_overlay.is_none() && desired.raster_overlay.is_some());
     let full_refresh = previous.is_none_or(|old| old.width != desired.width || old.height != desired.height) || raster_restored;
-    let raster_rows = desired.raster_overlay.as_ref().map_or(0, |overlay| overlay.rows.min(desired.height));
     if full_refresh {
         update.clear = true;
         let present_rows = desired.rows.len().min(desired.height);
-        for (row_index, row) in desired.rows.iter().take(present_rows).enumerate().skip(raster_rows) {
+        for (row_index, row) in desired.rows.iter().take(present_rows).enumerate() {
             update.rows.push((row_index, Arc::clone(row)));
         }
-        for row_index in present_rows.max(raster_rows)..desired.height {
+        for row_index in present_rows..desired.height {
             update.rows.push((row_index, Arc::default()));
         }
         // A clear invalidates the terminal's raster state along with its cell
@@ -3802,6 +3802,7 @@ mod tests {
     #[test]
     fn raster_overlay_is_added_and_removed_by_the_grid_diff() {
         let mut with_overlay = ViewportLayout::new(2, 2).desired_grid(&EngineFrame::new("", 0));
+        Arc::make_mut(&mut with_overlay.rows[0]).cells[0].grapheme = "A".into();
         with_overlay.raster_overlay = Some(Arc::new(RasterOverlay {
             frame_id: with_overlay.epoch,
             width: 2,
@@ -3811,7 +3812,9 @@ mod tests {
             background: RgbColor::new(0, 0, 0),
             quads: Arc::new(Vec::new()),
         }));
-        assert!(matches!(diff(None, &with_overlay).raster_overlay, Some(Some(_))));
+        let initial = diff(None, &with_overlay);
+        assert!(matches!(initial.raster_overlay, Some(Some(_))));
+        assert!(initial.rows.iter().any(|(row, cells)| *row == 0 && cells.cells[0].grapheme.as_str() == "A"));
 
         let mut without_overlay = with_overlay.clone();
         without_overlay.raster_overlay = None;
@@ -3849,6 +3852,30 @@ mod tests {
         assert_eq!(color_column.grapheme.as_str(), " ");
         assert_eq!(color_column.style.background, Some(CellColor::Rgb(CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha).color(CatppuccinColor::Mantle))));
         assert!(!color_column.style.reverse());
+    }
+
+    #[test]
+    fn line_number_gutter_stays_fixed_and_scrolls_to_the_number_right_edge() {
+        let text = FrameText::from("x\n".repeat(10_000));
+        let mut layout = ViewportLayout::new(20, 2);
+        layout.configure_dotfile_profile();
+        layout.top_line = 10_000;
+
+        let grid = layout.desired_grid(&EngineFrame::new(text.clone(), text.len()));
+        assert!(grid.rows[0].text().starts_with("01 "));
+        assert_eq!(grid.cursor, (3, 0));
+    }
+
+    #[test]
+    fn oversized_line_numbers_scroll_horizontally_inside_the_fixed_field() {
+        let last_four_digits = line_number_prefix(Some(12_344), 12_344, 5, false, &[]);
+        assert_eq!(last_four_digits.text(), "2345 ");
+
+        let crossing = line_number_prefix(Some(9_999), 9_999, 5, false, &[]);
+        assert_eq!(crossing.text(), "0000 ");
+
+        let oversized_relative_distance = line_number_prefix(Some(12_345), 0, 5, true, &[]);
+        assert_eq!(oversized_relative_distance.text(), "2345 ");
     }
 
     #[test]

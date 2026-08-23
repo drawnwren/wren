@@ -30,6 +30,87 @@ pub enum TextObject {
     Brackets(char),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelimiterPair {
+    open: char,
+    close: char,
+}
+
+impl DelimiterPair {
+    pub const PARENTHESES: Self = Self { open: '(', close: ')' };
+    pub const BRACKETS: Self = Self { open: '[', close: ']' };
+    pub const BRACES: Self = Self { open: '{', close: '}' };
+    pub const ANGLES: Self = Self { open: '<', close: '>' };
+    pub const ALL: [Self; 4] = [Self::PARENTHESES, Self::BRACKETS, Self::BRACES, Self::ANGLES];
+
+    #[must_use]
+    #[inline]
+    pub const fn from_delimiter(delimiter: char) -> Option<Self> {
+        match delimiter {
+            '(' | ')' => Some(Self::PARENTHESES),
+            '[' | ']' => Some(Self::BRACKETS),
+            '{' | '}' => Some(Self::BRACES),
+            '<' | '>' => Some(Self::ANGLES),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn from_open(delimiter: char) -> Option<Self> {
+        match delimiter {
+            '(' => Some(Self::PARENTHESES),
+            '[' => Some(Self::BRACKETS),
+            '{' => Some(Self::BRACES),
+            '<' => Some(Self::ANGLES),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn from_close(delimiter: char) -> Option<Self> {
+        match delimiter {
+            ')' => Some(Self::PARENTHESES),
+            ']' => Some(Self::BRACKETS),
+            '}' => Some(Self::BRACES),
+            '>' => Some(Self::ANGLES),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn for_match_motion(delimiter: char) -> Option<Self> {
+        match delimiter {
+            '(' | ')' => Some(Self::PARENTHESES),
+            '[' | ']' => Some(Self::BRACKETS),
+            '{' | '}' => Some(Self::BRACES),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn open(self) -> char {
+        self.open
+    }
+
+    #[must_use]
+    #[inline]
+    pub const fn close(self) -> char {
+        self.close
+    }
+
+    /// Vim's `%` pair motion recognizes parentheses, brackets, and braces,
+    /// while angle brackets remain available to text objects only.
+    #[must_use]
+    #[inline]
+    pub const fn supports_match_motion(self) -> bool {
+        self.open != '<'
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Motion {
     Left,
@@ -493,11 +574,11 @@ fn text_object(character: char, index: usize) -> Result<TextObject, GrammarError
         'W' => Ok(TextObject::BigWord),
         'p' => Ok(TextObject::Paragraph),
         '\'' | '"' | '`' => Ok(TextObject::Quotes(character)),
-        '(' | ')' | 'b' => Ok(TextObject::Brackets('(')),
-        '[' | ']' => Ok(TextObject::Brackets('[')),
-        '{' | '}' | 'B' => Ok(TextObject::Brackets('{')),
-        '<' | '>' => Ok(TextObject::Brackets('<')),
-        _ => Err(GrammarError::UnexpectedKey { index, key: KeyCode::Char(character) }),
+        'b' => Ok(TextObject::Brackets(DelimiterPair::PARENTHESES.open())),
+        'B' => Ok(TextObject::Brackets(DelimiterPair::BRACES.open())),
+        _ => DelimiterPair::from_delimiter(character)
+            .map(|pair| TextObject::Brackets(pair.open()))
+            .ok_or(GrammarError::UnexpectedKey { index, key: KeyCode::Char(character) }),
     }
 }
 
@@ -515,6 +596,19 @@ mod tests {
 
     fn operation(motion: Motion, count: u32, range_kind: RangeKind) -> ParseResult {
         ParseResult::Command(Command::ApplyOperator { operator: Operator::Delete, motion, count: nonzero(count), register: None, range_kind })
+    }
+
+    #[test]
+    fn delimiter_pairs_are_the_single_source_for_open_close_and_motion_policy() {
+        for pair in DelimiterPair::ALL {
+            assert_eq!(DelimiterPair::from_open(pair.open()), Some(pair));
+            assert_eq!(DelimiterPair::from_close(pair.close()), Some(pair));
+            assert_eq!(DelimiterPair::from_delimiter(pair.open()), Some(pair));
+            assert_eq!(DelimiterPair::from_delimiter(pair.close()), Some(pair));
+        }
+        assert_eq!(DelimiterPair::for_match_motion('('), Some(DelimiterPair::PARENTHESES));
+        assert_eq!(DelimiterPair::for_match_motion('>'), None);
+        assert_eq!(DelimiterPair::from_delimiter('x'), None);
     }
 
     #[test]

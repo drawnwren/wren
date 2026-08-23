@@ -5,7 +5,9 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use thiserror::Error;
-use wren_grammar::{Command, Grammar, KeyCode, KeyEvent, Modifiers, Motion, Operator, ParseResult, ParseState, RangeKind, Register, TargetAction, TextObject};
+use wren_grammar::{
+    Command, DelimiterPair, Grammar, KeyCode, KeyEvent, Modifiers, Motion, Operator, ParseResult, ParseState, RangeKind, Register, TargetAction, TextObject,
+};
 use wren_position::LazyLinePositionIndex;
 use wren_text::{DefaultText, TextStore};
 use wren_types::{
@@ -1137,7 +1139,7 @@ impl Editor {
         let last_byte = previous_char_boundary(&text, selected_end.min(text.len()));
         let last_line_end = line_end_with_newline(&text, last_byte);
         let mut candidates = vec![word_object_range(&text, cursor, false), first_line..last_line_end, 0..text.len()];
-        candidates.extend(['(', '[', '{', '<'].into_iter().map(|open| bracket_object_range(&text, cursor, open, true)));
+        candidates.extend(DelimiterPair::ALL.into_iter().map(|pair| bracket_object_range(&text, cursor, pair.open(), true)));
         let next = candidates
             .into_iter()
             .filter(|candidate| {
@@ -1343,7 +1345,9 @@ impl Editor {
                 self.leave_insert();
                 Ok(None)
             }
-            KeyCode::Char(character) if key.modifiers.is_empty() && self.smart_indent && matches!(character, '}' | ']' | ')') => {
+            KeyCode::Char(character)
+                if key.modifiers.is_empty() && self.smart_indent && DelimiterPair::from_close(character).is_some_and(DelimiterPair::supports_match_motion) =>
+            {
                 self.insert_smart_closing_delimiter(character)
             }
             KeyCode::Char(character) if key.modifiers.is_empty() => self.insert_character(character),
@@ -2505,22 +2509,18 @@ fn frame_matching_pair(text: &FrameText, byte: usize) -> usize {
         let Some(character) = cursor.next() else {
             break;
         };
-        if matches!(character, '(' | ')' | '[' | ']' | '{' | '}') {
-            candidate = Some((position, character));
+        if let Some(pair) = DelimiterPair::for_match_motion(character) {
+            candidate = Some((position, character, pair));
             break;
         }
     }
-    let Some((origin, character)) = candidate else {
+    let Some((origin, character, pair)) = candidate else {
         return byte;
     };
-    match character {
-        '(' => frame_matching_pair_forward(text, origin, '(', ')'),
-        '[' => frame_matching_pair_forward(text, origin, '[', ']'),
-        '{' => frame_matching_pair_forward(text, origin, '{', '}'),
-        ')' => frame_matching_pair_backward(text, origin, '(', ')'),
-        ']' => frame_matching_pair_backward(text, origin, '[', ']'),
-        '}' => frame_matching_pair_backward(text, origin, '{', '}'),
-        _ => None,
+    if character == pair.open() {
+        frame_matching_pair_forward(text, origin, pair.open(), pair.close())
+    } else {
+        frame_matching_pair_backward(text, origin, pair.open(), pair.close())
     }
     .unwrap_or(byte)
 }
@@ -2613,7 +2613,9 @@ fn frame_prefix_ends_with_open_delimiter(text: &FrameText, start: usize, end: us
         cursor = text.previous_char_boundary(cursor);
         match text.character_at(cursor) {
             Some(' ' | '\t') => {}
-            Some(character) => return matches!(character, '{' | '[' | '('),
+            Some(character) => {
+                return DelimiterPair::from_open(character).is_some_and(DelimiterPair::supports_match_motion);
+            }
             None => return false,
         }
     }
@@ -2854,22 +2856,14 @@ fn matching_pair(text: &str, byte: usize) -> usize {
     let line_end = line_end(text, byte);
     let candidate = text[byte.min(text.len())..line_end]
         .char_indices()
-        .find(|(_, character)| matches!(character, '(' | ')' | '[' | ']' | '{' | '}'))
-        .map(|(offset, character)| (byte.min(text.len()) + offset, character));
-    let Some((origin, character)) = candidate else {
+        .find_map(|(offset, character)| DelimiterPair::for_match_motion(character).map(|pair| (byte.min(text.len()) + offset, character, pair)));
+    let Some((origin, character, pair)) = candidate else {
         return byte;
     };
-    let (open, close, forward) = match character {
-        '(' => ('(', ')', true),
-        '[' => ('[', ']', true),
-        '{' => ('{', '}', true),
-        ')' => ('(', ')', false),
-        ']' => ('[', ']', false),
-        '}' => ('{', '}', false),
-        _ => return byte,
-    };
+    let open = pair.open();
+    let close = pair.close();
     let mut depth = 0_u32;
-    if forward {
+    if character == open {
         for (offset, current) in text[origin..].char_indices() {
             if current == open {
                 depth = depth.saturating_add(1);
@@ -2969,13 +2963,7 @@ fn quote_object_range(text: &str, byte: usize, quote: char, around: bool) -> Ran
 }
 
 fn bracket_object_range(text: &str, byte: usize, open: char, around: bool) -> Range<usize> {
-    let close = match open {
-        '(' => ')',
-        '[' => ']',
-        '{' => '}',
-        '<' => '>',
-        _ => open,
-    };
+    let close = DelimiterPair::from_open(open).map_or(open, DelimiterPair::close);
     let left = text[..byte].rfind(open);
     let right = text[byte..].find(close).map(|offset| byte + offset);
     match (left, right) {
