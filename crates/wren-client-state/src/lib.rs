@@ -338,7 +338,7 @@ mod tests {
                 height: 4,
                 rows: (0..4).map(|_| Arc::new(CellRow::default())).collect(),
                 cursor: (0, 0),
-                raster_overlay: None,
+                raster_layers: Default::default(),
             },
         };
         store.save_resume(&resume(9)).expect("save resume");

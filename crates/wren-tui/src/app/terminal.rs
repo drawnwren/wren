@@ -542,11 +542,15 @@ pub(super) fn send_pty(terminal: &mut Option<PtySession>, bytes: &[u8]) -> Resul
 }
 
 pub(super) fn send_pty_mouse(terminal: &mut Option<PtySession>, event: &TerminalInput) -> Result<()> {
-    let Some(terminal) = terminal.as_mut().filter(|terminal| {
-        terminal.surface().mouse_protocol_mode() != vt100::MouseProtocolMode::None
-            && terminal.surface().mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
-    }) else {
+    let Some(terminal) = terminal.as_mut() else {
         return Ok(());
     };
-    terminal.send_input(&terminal_mouse_bytes(event)).map_err(Into::into)
+    let bytes = if terminal.surface().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+        && terminal.surface().mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr
+    {
+        terminal_mouse_bytes(event)
+    } else {
+        terminal_scroll_fallback_bytes(event)
+    };
+    if bytes.is_empty() { Ok(()) } else { terminal.send_input(&bytes).map_err(Into::into) }
 }

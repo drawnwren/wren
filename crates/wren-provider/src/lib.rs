@@ -107,7 +107,7 @@ const fn default_highlight_priority() -> u32 {
 pub struct HighlightResult {
     pub key: FreshnessKey,
     pub freshness: Freshness,
-    pub spans: Vec<HighlightSpan>,
+    pub spans: Arc<[HighlightSpan]>,
     pub requested_ranges: Vec<Range<usize>>,
 }
 
@@ -165,6 +165,17 @@ struct ProviderDocument {
     /// edit it before the next parse. This is deliberately provider-owned:
     /// the interactive client never needs to parse or retain syntax trees.
     syntax_tree: Option<Tree>,
+    /// Repeated viewport demand is overwhelmingly common while the document
+    /// is unchanged. Retain its immutable semantic result so freshness checks
+    /// do not rerun Tree-sitter merely because another client frame asked for
+    /// the same bounded ranges.
+    highlight_cache: Option<CachedHighlight>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedHighlight {
+    requested_ranges: Vec<Range<usize>>,
+    spans: Arc<[HighlightSpan]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,6 +382,7 @@ impl ProviderActor {
                 if document.revision != revision {
                     return Err(ProviderError::StaleDocumentRevision { expected: document.revision, actual: revision });
                 }
+                document.highlight_cache = None;
                 refresh_document_syntax(document);
                 Ok(ProviderResponse::Updated { key: document_key(document_id, revision, generation) })
             }
@@ -405,6 +417,7 @@ impl ProviderActor {
             generation,
             grammar_backend: GrammarBackend::DynamicWasmFallback,
             syntax_tree: None,
+            highlight_cache: None,
         };
         refresh_document_syntax(&mut document);
         self.documents.insert(document_id, document);
@@ -412,12 +425,22 @@ impl ProviderActor {
     }
 
     fn highlight(&mut self, document_id: DocumentId, demand: ProviderDemand) -> Result<HighlightResult, ProviderError> {
-        let (documents, lexical_accelerator) = (&self.documents, &mut self.lexical_accelerator);
-        let document = documents.get(&document_id).ok_or(ProviderError::UnknownDocument(document_id))?;
+        let (documents, lexical_accelerator) = (&mut self.documents, &mut self.lexical_accelerator);
+        let document = documents.get_mut(&document_id).ok_or(ProviderError::UnknownDocument(document_id))?;
         let freshness = revision_freshness(document.revision, demand.revision);
         let mut requested_ranges = demand.visible;
         requested_ranges.extend(demand.near_viewport);
         requested_ranges = coalesce_ranges(requested_ranges, document.text.len());
+        if let Some(cached) = &document.highlight_cache
+            && cached.requested_ranges == requested_ranges
+        {
+            return Ok(HighlightResult {
+                key: document_key(document_id, document.revision, document.generation),
+                freshness,
+                spans: Arc::clone(&cached.spans),
+                requested_ranges,
+            });
+        }
         let mut spans = document
             .syntax_tree
             .as_ref()
@@ -437,6 +460,8 @@ impl ProviderActor {
         }
         spans.sort_by_key(|span| (span.range.start, span.range.end, span.priority));
         spans.dedup();
+        let spans: Arc<[HighlightSpan]> = spans.into();
+        document.highlight_cache = Some(CachedHighlight { requested_ranges: requested_ranges.clone(), spans: Arc::clone(&spans) });
         Ok(HighlightResult { key: document_key(document_id, document.revision, document.generation), freshness, spans, requested_ranges })
     }
 
@@ -1341,6 +1366,47 @@ mod tests {
     }
 
     #[test]
+    fn identical_viewport_demand_reuses_semantic_spans_until_text_changes() {
+        let mut actor = ProviderActor::default();
+        let document_id = DocumentId::new(77);
+        let bundle = bundle();
+        let source = "fn old_name() {}\n";
+        actor
+            .handle(ProviderRequest::OpenDocument { document_id, revision: DocumentRevision::new(1), text: source.into(), bundle: bundle.clone() })
+            .expect("open provider document");
+        let demand = |revision| ProviderRequest::Demand {
+            document_id,
+            demand: ProviderDemand {
+                revision: DocumentRevision::new(revision),
+                visible: std::iter::once(0..source.len()).collect(),
+                near_viewport: Vec::new(),
+                priority: Priority::Visible,
+            },
+        };
+        let ProviderResponse::Highlight(first) = actor.handle(demand(1)).expect("first highlight") else {
+            panic!("highlight response expected");
+        };
+        let ProviderResponse::Highlight(reused) = actor.handle(demand(1)).expect("reused highlight") else {
+            panic!("highlight response expected");
+        };
+        assert!(Arc::ptr_eq(&first.spans, &reused.spans));
+
+        actor
+            .handle(ProviderRequest::ApplyTransactions {
+                document_id,
+                from_revision: DocumentRevision::new(1),
+                revision: DocumentRevision::new(2),
+                generation: bundle.provider_generation(),
+                transactions: vec![Transaction::new(DocumentRevision::new(1), vec![Edit::new(3..11, "new_name")]).expect("valid edit")],
+            })
+            .expect("apply provider edit");
+        let ProviderResponse::Highlight(changed) = actor.handle(demand(2)).expect("changed highlight") else {
+            panic!("highlight response expected");
+        };
+        assert!(!Arc::ptr_eq(&first.spans, &changed.spans));
+    }
+
+    #[test]
     fn completion_is_revision_validated_and_accepts_atomically() {
         let local = vec![CompletionCandidate {
             label: "alphabet".into(),
@@ -1520,7 +1586,7 @@ mod tests {
         let mut actor = ProviderActor::cpu_only();
         let result = highlighted(&mut actor, 9, 1, source, fallback_bundle, 0..source.len());
         assert_eq!(actor.acceleration_backend(), AccelerationBackend::Cpu);
-        assert_eq!(result.spans, lexical_highlight_text(source));
+        assert_eq!(result.spans.as_ref(), lexical_highlight_text(source).as_slice());
     }
 
     #[test]
@@ -1531,7 +1597,7 @@ mod tests {
         let mut actor = ProviderActor::default();
         let result = highlighted(&mut actor, 10, 1, source, fallback_bundle, 0..source.len());
         assert!(matches!(actor.acceleration_backend(), AccelerationBackend::Pending | AccelerationBackend::Cpu));
-        assert_eq!(result.spans, lexical_highlight_text(source));
+        assert_eq!(result.spans.as_ref(), lexical_highlight_text(source).as_slice());
     }
 
     #[test]

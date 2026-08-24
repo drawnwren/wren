@@ -265,6 +265,12 @@ fn external_conflict_merge_opens_an_editable_pane_with_disjoint_changes() {
     assert_eq!(app.views.window_count(), 2);
     assert_eq!(app.inactive.len(), 1, "the original local replica remains beside the merge pane");
     assert!(app.message.contains("semantic merge pane"));
+
+    app.test_ex("w");
+    assert_eq!(fs::read_to_string(path).expect("committed merge"), "ours\ntheirs\n");
+    assert!(!app.active.editor.is_dirty());
+    assert!(!app.inactive[0].editor.is_dirty());
+    assert!(app.message.contains("semantic merge committed"));
 }
 
 #[test]
@@ -308,6 +314,42 @@ fn replay_routes_overlapping_edits_to_the_semantic_merge_pane() {
     assert!(app.active.name().starts_with("Merge:"));
     assert!(app.active.editor.contents().contains("<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs"));
     assert!(app.message.contains("conflict block"));
+}
+
+#[test]
+fn unresolved_semantic_merge_markers_can_never_be_written_to_the_target() {
+    let (_directory, path, mut app) = app_with_fixture("conflict.txt", "base\n", None);
+    replace_active_text(&mut app, 0..4, "ours");
+    fs::write(&path, "theirs\n").expect("external writer");
+
+    app.test_ex("w");
+    app.test_input(TerminalInput::Key(terminal_character('3')));
+    assert!(app.active.editor.contents().contains("<<<<<<< ours"));
+
+    app.test_ex("w");
+
+    assert_eq!(fs::read_to_string(&path).expect("target remains untouched"), "theirs\n");
+    assert!(app.active.editor.is_dirty());
+    assert!(app.message.contains("merge not written"));
+    assert!(app.active.document.presentation_path().is_none(), "the merge pane must be a scratch document");
+}
+
+#[test]
+fn semantic_merge_commit_rechecks_the_disk_and_never_overwrites_a_new_writer() {
+    let (_directory, path, mut app) = app_with_fixture("conflict.txt", "base\n", None);
+    replace_active_text(&mut app, 0..4, "ours");
+    fs::write(&path, "theirs\n").expect("first external writer");
+    app.test_ex("w");
+    app.test_input(TerminalInput::Key(terminal_character('3')));
+
+    let merge_len = app.active.editor.document_end_byte();
+    replace_active_text(&mut app, 0..merge_len, "resolved\n");
+    fs::write(&path, "newest\n").expect("second external writer");
+    app.test_ex("w");
+
+    assert_eq!(fs::read_to_string(&path).expect("new writer wins this attempt"), "newest\n");
+    assert!(app.active.editor.is_dirty());
+    assert!(app.message.contains("review and :write again") || app.message.contains("resolve and :write again"));
 }
 
 #[test]
@@ -451,6 +493,14 @@ fn embedded_agent_mouse_coordinates_are_relative_to_the_harness_surface() {
 }
 
 #[test]
+fn agent_enter_shift_enter_and_untracked_wheel_input_remain_distinct() {
+    assert_eq!(terminal_key_bytes(terminal_key(TerminalKeyCode::Enter)), Some(b"\r".to_vec()));
+    assert_eq!(terminal_key_bytes(TerminalKey::modified(TerminalKeyCode::Enter, Modifiers::SHIFT)), Some(b"\x1b[13;2u".to_vec()));
+    assert_eq!(terminal_scroll_fallback_bytes(&TerminalInput::scroll(-3, 2, 4)), b"\x1b[A");
+    assert_eq!(terminal_scroll_fallback_bytes(&TerminalInput::scroll(6, 2, 4)), b"\x1b[B\x1b[B");
+}
+
+#[test]
 #[cfg(unix)]
 fn embedded_agent_participates_in_ctrl_w_window_navigation() {
     let mut app = App::open(None, None).expect("app");
@@ -474,6 +524,9 @@ fn embedded_agent_participates_in_ctrl_w_window_navigation() {
     assert!(!app.agent_sidebar_visible);
     assert!(!app.input_focus.is_agent());
     assert!(app.agent_terminal.as_ref().is_some_and(|terminal| terminal.exit_code().is_none()));
+
+    app.start_buffer_picker().expect("buffer picker");
+    assert!(app.picker_candidates.contains(&PickerItem::Agent), "a live hidden OMP session remains selectable as a buffer");
 }
 
 #[test]
@@ -525,7 +578,7 @@ fn open_test_file_picker(app: &mut App, source: PathBuf) {
 
 fn assert_test_file_picker(app: &App, frame: &DesiredGrid) {
     let rendered = grid_text(frame);
-    assert!(frame.raster_overlay.is_none(), "the startup tiling must yield to the picker");
+    assert!(frame.raster_layers.background.is_none(), "the startup tiling must yield to the picker");
     assert!(rendered.contains("Find Files (1)"));
     assert!(rendered.contains("main.rs"), "{rendered}");
     assert!(rendered.contains("println!(\"preview\")"));
@@ -543,20 +596,26 @@ fn file_picker_is_a_telescope_surface_with_results_and_preview() {
     let mut app = App::open(None, None).expect("app");
     let mut layout = dotfile_layout(100, 30);
     let startup = desired_frame(&mut layout, &app);
-    assert!(startup.raster_overlay.is_some());
+    assert!(startup.raster_layers.background.is_some());
 
     open_test_file_picker(&mut app, source);
     let frame = desired_frame(&mut layout, &app);
     assert_test_file_picker(&app, &frame);
-    assert_eq!(wren_view::diff(Some(&startup), &frame).raster_overlay, Some(None));
+    assert_eq!(wren_view::diff(Some(&startup), &frame).raster_layers.background, Some(None));
 
     app.test_prompt_key(terminal_key(TerminalKeyCode::Escape));
     let restored = desired_frame(&mut layout, &app);
-    assert!(restored.raster_overlay.is_some(), "closing the picker must restore the startup tiling");
+    assert!(restored.raster_layers.background.is_some(), "closing the picker must restore the startup tiling");
     assert!(!grid_text(&restored).contains("Find Files"));
     let restored_update = wren_view::diff(Some(&frame), &restored);
-    assert!(restored_update.clear, "restoring the tiling must clear picker cells that would otherwise remain above it");
-    assert!(matches!(restored_update.raster_overlay, Some(Some(_))));
+    assert!(!restored_update.clear, "restoring a raster layer must not force a cell-plane clear");
+    assert!(matches!(restored_update.raster_layers.background, Some(Some(_))));
+    for (row_index, expected) in restored.rows.iter().enumerate().filter(|(row_index, expected)| frame.rows.get(*row_index) != Some(expected)) {
+        assert!(
+            restored_update.rows.iter().any(|(updated_row, cells)| *updated_row == row_index && cells == expected),
+            "every changed picker row must be restored independently of the background raster"
+        );
+    }
 }
 
 #[test]
@@ -565,13 +624,13 @@ fn ghostty_pixel_only_resize_rebuilds_the_startup_canvas_at_physical_aspect() {
     let mut layout = dotfile_layout(80, 24);
     app.resize_terminal_to(TerminalDimensions { columns: 80, rows: 24, pixel_width: Some(800), pixel_height: Some(480) });
     let initial = desired_frame(&mut layout, &app);
-    assert_eq!(initial.raster_overlay.as_ref().map(|overlay| (overlay.width, overlay.height)), Some((480, 276)));
+    assert_eq!(initial.raster_layers.background.as_ref().map(|layer| (layer.width, layer.height)), Some((480, 276)));
 
     // Ghostty can change only the backing pixel dimensions when its font or
     // display scale changes, while retaining the same terminal cell grid.
     app.resize_terminal_to(TerminalDimensions { columns: 80, rows: 24, pixel_width: Some(960), pixel_height: Some(720) });
     let resized = desired_frame(&mut layout, &app);
-    assert_eq!(resized.raster_overlay.as_ref().map(|overlay| (overlay.width, overlay.height)), Some((480, 345)));
+    assert_eq!(resized.raster_layers.background.as_ref().map(|layer| (layer.width, layer.height)), Some((480, 345)));
 }
 
 #[test]
@@ -932,9 +991,8 @@ fn large_rust_open_navigation_and_edit_stay_within_frame_budgets() {
     app.resize_terminal(40, 120);
     app.schedule_provider_refreshes(layout.height);
     let (_frame, first_frame) = desired_frame_profiled(&mut layout, &app);
-    let last_line = app.active.editor.text().byte_of_line(13_999);
     let navigation_input_at = Instant::now();
-    app.active.editor.set_cursor(last_line);
+    app.dispatch_key(KeyEvent::character('G'));
     let navigation_input_elapsed = navigation_input_at.elapsed();
     let navigation_schedule_at = Instant::now();
     app.schedule_provider_refreshes(layout.height);
@@ -1660,7 +1718,7 @@ fn keyboard_visual_mode_is_painted_without_erasing_syntax_foreground() {
         .rows
         .iter()
         .flat_map(|row| row.cells.iter())
-        .filter(|cell| cell.style.background == Some(CellColor::Rgb(app.theme.color(CatppuccinColor::Surface2))))
+        .filter(|cell| cell.style.background == Some(CellColor::Rgb(app.theme.color(CatppuccinColor::Surface1))))
         .collect::<Vec<_>>();
     assert_eq!(selected.iter().map(|cell| cell.grapheme.as_str()).collect::<String>(), "fn");
     assert_eq!(
@@ -1668,6 +1726,51 @@ fn keyboard_visual_mode_is_painted_without_erasing_syntax_foreground() {
         normal_foregrounds,
         "Visual background must compose with the maximum-priority highlight foreground"
     );
+    assert!(selected.iter().all(|cell| cell.style.bold()), "Visual selection mirrors Neovim's light-grey bold group");
+}
+
+#[test]
+fn cpp_standard_library_qualified_calls_use_one_subdued_foreground() {
+    let namespace = provider_decoration(HighlightSpan::new(0..3, "semantic.namespace", u32::MAX));
+    let function = provider_decoration(HighlightSpan::new(5..9, "function.builtin", u32::MAX));
+
+    assert_eq!(namespace.style.foreground, Some(CellColor::Theme(CatppuccinColor::Blue)));
+    assert_eq!(function.style.foreground, namespace.style.foreground, "std::move must not split into two bright token colors");
+    assert!(!provider_cell_style("keyword").bold(), "Neovim's Keyword group is not bold");
+    assert!(provider_cell_style("conditional").italic(), "Neovim's Conditional group is italic");
+}
+
+#[test]
+fn writing_a_cleanly_highlighted_buffer_does_not_recolor_source_text() {
+    let (_directory, _path, mut app) = app_with_fixture("write-color.rs", "fn main() {}\n", None);
+    app.format_on_save = false;
+    app.test_key(terminal_character('A'));
+    app.type_text(" // edited");
+    app.test_key(terminal_key(TerminalKeyCode::Escape));
+    let revision = app.active.editor.revision();
+    app.decorations.insert(app.active.buffer_id, BufferDecorations::new(revision, vec![provider_decoration(HighlightSpan::new(0..2, "keyword", 1_000_000))]));
+    let mut layout = dotfile_layout(40, 5);
+    let before = desired_frame(&mut layout, &app);
+    let before_styles = before.rows[0].cells.iter().skip(3).map(|cell| cell.style).collect::<Vec<_>>();
+
+    app.save(None).expect("write buffer");
+    let after = desired_frame(&mut layout, &app);
+    let after_styles = after.rows[0].cells.iter().skip(3).map(|cell| cell.style).collect::<Vec<_>>();
+
+    assert_eq!(after_styles, before_styles, "write completion must not flash source cells red or replace their syntax styles");
+}
+
+#[test]
+fn location_picker_displays_workspace_relative_paths() {
+    let (directory, path, mut app) = app_with_fixture("editor.rs", "fn target() {}\n", None);
+    app.quickfix = vec![QuickfixEntry::new(path.clone(), 1, 4, "target reference")];
+    app.start_location_picker(PickerSource::Jumps, "").expect("location picker");
+
+    let overlay = app.picker_overlay().expect("picker overlay");
+    assert_eq!(overlay.rows[0].label.as_ref(), "editor.rs:1:4");
+    assert!(!overlay.rows[0].label.contains(directory.path().to_string_lossy().as_ref()));
+    assert!(app.message.contains("editor.rs:1:4"));
+    assert!(!app.message.contains(directory.path().to_string_lossy().as_ref()));
 }
 
 #[test]
@@ -1864,7 +1967,7 @@ fn click_drag_enters_visual_mode_and_selects_rendered_cells() {
         .rows
         .iter()
         .flat_map(|row| row.cells.iter())
-        .filter(|cell| cell.style.background == Some(CellColor::Rgb(app.theme.color(CatppuccinColor::Surface2))))
+        .filter(|cell| cell.style.background == Some(CellColor::Rgb(app.theme.color(CatppuccinColor::Surface1))))
         .map(|cell| cell.grapheme.as_str())
         .collect::<String>();
     assert_eq!(selected, "bcde");

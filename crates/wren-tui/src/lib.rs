@@ -335,7 +335,6 @@ fn desired_frame(layout: &mut ViewportLayout, app: &App) -> DesiredGrid {
         return app.desired_terminal_grid(layout);
     }
     let frame = app.active.editor.frame();
-    layout.ensure_cursor_visible(&frame, 1);
     let frames = buffer_frames(app, frame);
     let prompt = prompt_text(app);
     let viewports = decoration_viewports(app);
@@ -485,7 +484,6 @@ fn desired_frame_profiled(layout: &mut ViewportLayout, app: &App) -> (DesiredGri
         return (app.desired_terminal_grid(layout), timings);
     }
     let frame = app.active.editor.frame();
-    layout.ensure_cursor_visible(&frame, 1);
     let frames = buffer_frames(app, frame);
     let prompt = prompt_text(app);
     let viewports = decoration_viewports(app);
@@ -755,7 +753,7 @@ fn add_selection_decoration(app: &App, decorations: &mut DecorationSetBuilder) {
         app.active.buffer_id,
         vec![DecorationSpan::new(
             selection,
-            CellStyle::default().without_foreground().with_background(CellColor::Theme(CatppuccinColor::Surface2)),
+            CellStyle::default().without_foreground().with_background(CellColor::Theme(CatppuccinColor::Surface1)).with_bold(),
             // Selection is appended after syntax and semantic decorations, so
             // tying their maximum priority lets it own the background while
             // retaining the highlighter's foreground and text attributes.
@@ -895,20 +893,22 @@ enum PickerSource {
 enum PickerItem {
     Path(PathBuf),
     Location(QuickfixEntry),
+    Agent,
 }
 
 impl PickerItem {
-    fn path(&self) -> &Path {
+    fn path(&self) -> Option<&Path> {
         match self {
-            Self::Path(path) => path,
-            Self::Location(entry) => &entry.path,
+            Self::Path(path) => Some(path),
+            Self::Location(entry) => Some(&entry.path),
+            Self::Agent => None,
         }
     }
 
     fn location(&self) -> Option<&QuickfixEntry> {
         match self {
             Self::Location(entry) => Some(entry),
-            Self::Path(_) => None,
+            Self::Path(_) | Self::Agent => None,
         }
     }
 
@@ -916,6 +916,7 @@ impl PickerItem {
         match self {
             Self::Path(path) => path.to_string_lossy().into_owned(),
             Self::Location(entry) => entry.display(),
+            Self::Agent => "Oh My Pi omp agent terminal".to_owned(),
         }
     }
 }
@@ -1245,6 +1246,17 @@ struct BufferState {
     git_hunks: Vec<GitHunk>,
     git_branch: Option<Box<str>>,
     display_name: Option<Box<str>>,
+    /// Scratch merge panes never own the destination document. Keeping the
+    /// checked disk snapshot here lets `:write` commit a reviewed resolution
+    /// without ever making conflict markers writable through the pane itself.
+    merge_target: Option<MergeTarget>,
+}
+
+#[derive(Debug, Clone)]
+struct MergeTarget {
+    path: PathBuf,
+    theirs: Arc<str>,
+    original_buffer_id: BufferId,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1341,6 +1353,7 @@ impl BufferState {
                 git_hunks: initial_git_hunks,
                 git_branch,
                 display_name: None,
+                merge_target: None,
             },
             message,
         ))
@@ -1355,11 +1368,14 @@ impl BufferState {
         Ok(buffer)
     }
 
-    fn merge_buffer(buffer_id: BufferId, document_id: DocumentId, path: &Path) -> Result<Self> {
-        let (document, opened) = LocalDocument::open(path)?;
+    fn merge_buffer(buffer_id: BufferId, document_id: DocumentId, target: MergeTarget, text: String) -> Result<Self> {
+        let (document, mut opened) = LocalDocument::unnamed();
+        opened.text = text;
+        opened.read_only = false;
         let (mut buffer, _) = Self::from_opened(buffer_id, document_id, document, opened, None, None)?;
-        let name = format!("Merge: {}", path.display());
+        let name = format!("Merge: {}", target.path.display());
         buffer.display_name = Some(name.into_boxed_str());
+        buffer.merge_target = Some(target);
         Ok(buffer)
     }
 
@@ -2078,6 +2094,10 @@ fn terminal_key_bytes(key: TerminalKey) -> Option<Vec<u8>> {
             bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
         }
         TerminalKeyCode::Escape => bytes.push(0x1b),
+        // Preserve modified Enter for terminal applications with multiline
+        // composers. Collapsing Shift-Enter to CR makes it indistinguishable
+        // from the send action used by OMP.
+        TerminalKeyCode::Enter if key.shift() => bytes.extend_from_slice(b"\x1b[13;2u"),
         TerminalKeyCode::Enter => bytes.push(b'\r'),
         TerminalKeyCode::Tab => bytes.push(b'\t'),
         TerminalKeyCode::Backspace => bytes.push(0x7f),
@@ -2112,6 +2132,14 @@ fn terminal_mouse_bytes(event: &TerminalInput) -> Vec<u8> {
             encode(button, *column, *row, false).repeat(events).into_bytes()
         }
     }
+}
+
+fn terminal_scroll_fallback_bytes(event: &TerminalInput) -> Vec<u8> {
+    let TerminalInput::Mouse { action: MouseAction::Scroll(lines), .. } = event else {
+        return Vec::new();
+    };
+    let arrow = if *lines < 0 { b"\x1b[A".as_slice() } else { b"\x1b[B".as_slice() };
+    arrow.repeat(lines.unsigned_abs().div_ceil(3).max(1))
 }
 
 const fn substitute_case_override(flags: SubstituteFlags) -> CaseOverride {
@@ -2269,6 +2297,13 @@ fn stable_document_id(path: Option<&Path>) -> DocumentId {
 /// selected for its relationship to the common document state, not simply by
 /// preferring whichever complete file was read last. Overlapping changes stay
 /// explicit in the output so the merge pane never silently drops either side.
+fn contains_conflict_markers(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("<<<<<<<") || line.starts_with("=======") || line.starts_with(">>>>>>>")
+    })
+}
+
 fn semantic_three_way_merge(base: &str, ours: &str, theirs: &str) -> ThreeWayMerge {
     let base_lines = base.split_inclusive('\n').collect::<Vec<_>>();
     let ours_lines = ours.split_inclusive('\n').collect::<Vec<_>>();

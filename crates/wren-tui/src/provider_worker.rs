@@ -516,7 +516,7 @@ fn refresh_provider(
                         if document_revision == revision
                 ) =>
         {
-            let spans = provider_decorations(highlight.spans);
+            let spans = provider_decorations(highlight.spans.iter().cloned());
             let full_document =
                 highlight.requested_ranges.len() == 1 && highlight.requested_ranges[0].start == 0 && highlight.requested_ranges[0].end >= document_len;
             Ok(ProviderWorkerResult::Decorations {
@@ -569,7 +569,7 @@ fn highlight_immediately(
         })
     });
     let result = checked_provider_response(document_id, uploaded, outcome, |response| match response {
-        ProviderResponse::Highlight(highlight) if highlight.freshness == Freshness::Fresh => Ok(highlight.spans),
+        ProviderResponse::Highlight(highlight) if highlight.freshness == Freshness::Fresh => Ok(highlight.spans.as_ref().to_vec()),
         response => Err(format!("stale or unexpected highlight {response:?}")),
     });
     let _ = reply.send(result);

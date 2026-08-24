@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
@@ -1183,7 +1184,20 @@ impl Editor {
         let range = self.selection_byte_range();
         let linewise = self.mode == Mode::VisualLine;
         let cursor = range.start;
-        self.apply_operator_range(operator, register, &text, range, linewise, Some(cursor))
+        let first_line = self.frame_text.line_of_byte(range.start);
+        let last_line = self.frame_text.line_of_byte(range.end.saturating_sub(1).max(range.start));
+        let line_count = u32::try_from(last_line.saturating_sub(first_line).saturating_add(1)).unwrap_or(u32::MAX);
+        let result = self.apply_operator_range(operator, register, &text, range, linewise, Some(cursor))?;
+        if result.is_some() && matches!(operator, Operator::Indent | Operator::Outdent) && !self.replaying_change {
+            self.state.last_change = Some(RepeatAction::Command(Command::ApplyOperator {
+                operator,
+                motion: Motion::WholeLine,
+                count: NonZeroU32::new(line_count).unwrap_or(NonZeroU32::MIN),
+                register: None,
+                range_kind: RangeKind::LineWise,
+            }));
+        }
+        Ok(result)
     }
 
     fn visual_paste(&mut self, _before: bool, register: Option<Register>) -> Result<Option<Transaction>, EngineError> {
@@ -3376,6 +3390,16 @@ mod tests {
         feed(&mut editor, "Vjy");
         assert_eq!(editor.mode(), Mode::Normal);
         assert_eq!(editor.register('"').map(|value| value.text.as_ref()), Some("eta\nsecond\n"));
+    }
+
+    #[test]
+    fn dot_repeats_the_line_span_of_a_visual_indent() {
+        let mut editor = editor("one\ntwo\nthree\nfour\n");
+        editor.set_indent_options(true, 2, 2, true);
+
+        feed(&mut editor, "Vj>jj.");
+
+        assert_eq!(editor.contents(), "  one\n  two\n  three\n  four\n");
     }
 
     #[test]

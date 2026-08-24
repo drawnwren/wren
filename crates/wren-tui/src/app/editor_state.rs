@@ -21,6 +21,9 @@ impl App {
         if self.tasks.is_document_blocked(self.active.document_id) {
             bail!("document has a pending TaskCommand; wait or cancel before saving");
         }
+        if path.is_none() && self.active.merge_target.is_some() {
+            return self.save_merge_resolution();
+        }
         if self.format_on_save
             && !self.format_disabled.contains(&self.active.document_id)
             && path.is_none()
@@ -140,7 +143,12 @@ impl App {
         Ok(())
     }
 
-    fn take_ours(&mut self, _conflict: SaveConflict) -> Result<()> {
+    fn take_ours(&mut self, conflict: SaveConflict) -> Result<()> {
+        let current = self.refresh_conflict_theirs(&conflict)?;
+        if current != conflict.theirs {
+            self.message = "file changed again; review the newest disk version before confirming take ours".to_owned();
+            return Ok(());
+        }
         let text = self.active.editor.contents();
         let report = self.active.document.save_ours(&text)?;
         self.save_conflict = None;
@@ -149,15 +157,12 @@ impl App {
     }
 
     fn open_semantic_merge(&mut self, conflict: SaveConflict) -> Result<()> {
+        let theirs = self.refresh_conflict_theirs(&conflict)?;
         let buffer_id = self.views.add_buffer();
         let merge_document_id = DocumentId::new(stable_hash(format!("merge:{}:{}", conflict.path.display(), buffer_id.get()).bytes()).max(2));
-        // Open the merge pane first, then derive the merge from the exact
-        // snapshot it tracked. If a writer changes the file during this step,
-        // the next `:write` sees the normal precondition failure rather than
-        // saving a merge made against a stale "theirs" value.
-        let mut merge = BufferState::merge_buffer(buffer_id, merge_document_id, &conflict.path)?;
-        let merged = semantic_three_way_merge(&conflict.base, &conflict.ours, &merge.base_text);
-        merge.editor = BufferState::configured_editor(&merged.text, false)?;
+        let merged = semantic_three_way_merge(&conflict.base, &conflict.ours, &theirs);
+        let target = MergeTarget { path: conflict.path, theirs, original_buffer_id: self.active.buffer_id };
+        let mut merge = BufferState::merge_buffer(buffer_id, merge_document_id, target, merged.text.clone())?;
         merge.editor.mark_dirty();
         apply_client_state(&mut merge, &self.client_state)?;
         self.mutations.register(merge_document_id, merged.text, true)?;
@@ -171,6 +176,57 @@ impl App {
             "semantic merge pane opened beside the original; review it, then :write".to_owned()
         } else {
             format!("semantic merge pane opened with {} conflict block(s); resolve <<<<<<< / ======= / >>>>>>>, then :write", merged.conflicts)
+        };
+        self.prime_active_syntax();
+        Ok(())
+    }
+
+    fn save_merge_resolution(&mut self) -> Result<()> {
+        let text = self.active.editor.contents();
+        if contains_conflict_markers(&text) {
+            self.message = "merge not written: resolve every conflict block first".to_owned();
+            return Ok(());
+        }
+        let target = self.active.merge_target.clone().ok_or_else(|| anyhow!("merge target disappeared"))?;
+        let (mut destination, opened) = LocalDocument::open(&target.path)?;
+        if opened.text != target.theirs.as_ref() {
+            return self.rebase_merge_resolution(target, text, opened.text, "file changed again while the merge pane was open");
+        }
+        let report = match destination.save(&text) {
+            Ok(report) => report,
+            Err(wren_session::SaveError::ExternalChange { .. }) => {
+                let newest = destination.read_current_text()?;
+                return self.rebase_merge_resolution(target, text, newest, "file changed while the merge resolution was being written");
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        self.active.editor.mark_clean();
+        self.active.base_hash = report.stamp.content_hash;
+        self.active.base_text = Arc::from(text.as_str());
+        if let Some(target) = &mut self.active.merge_target {
+            target.theirs = Arc::from(text.as_str());
+        }
+        if let Some(original) = self.inactive.iter_mut().find(|buffer| buffer.buffer_id == target.original_buffer_id) {
+            let document_id = original.document_id;
+            let saved = original.reload_from_disk()?;
+            self.mutations.register(document_id, saved, true)?;
+        }
+        self.message = format!("{} bytes written; semantic merge committed", report.bytes_written);
+        Ok(())
+    }
+
+    fn rebase_merge_resolution(&mut self, mut target: MergeTarget, ours: String, newest: String, reason: &str) -> Result<()> {
+        let merged = semantic_three_way_merge(&target.theirs, &ours, &newest);
+        target.theirs = Arc::from(newest);
+        self.active.editor = BufferState::configured_editor(&merged.text, false)?;
+        self.active.editor.mark_dirty();
+        self.active.merge_target = Some(target);
+        self.mutations.register(self.active.document_id, merged.text, true)?;
+        self.message = if merged.conflicts == 0 {
+            format!("{reason}; replayed the reviewed resolution onto the newest disk version — review and :write again")
+        } else {
+            format!("{reason}; kept the new conflict block(s) in the scratch merge pane — resolve and :write again")
         };
         self.prime_active_syntax();
         Ok(())

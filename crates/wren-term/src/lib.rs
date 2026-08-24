@@ -24,7 +24,7 @@ use termina::{Event, Parser, PlatformTerminal, Terminal};
 use thiserror::Error;
 use wren_types::Modifiers;
 pub use wren_types::{KeyCode as TerminalKeyCode, KeyEvent as TerminalKey};
-use wren_view::{CellColor, CellRow, CellStyle, RasterQuad, TerminalUpdate};
+use wren_view::{CellColor, CellRow, CellStyle, RasterLayer, RasterQuad, TerminalUpdate};
 
 pub trait TerminalBackend {
     type Error;
@@ -409,7 +409,9 @@ fn initialize_terminal(output: &mut impl Write) -> io::Result<()> {
 }
 
 fn cleanup_terminal(output: &mut impl Write) -> io::Result<()> {
-    write!(output, "\x1b_Ga=d,d=I,i={KITTY_RASTER_IMAGE_ID},q=2\x1b\\\x1b[m\x1b[?2026l\x1b[?25h\x1b[<1u")?;
+    delete_kitty_raster_layer(output, TerminalRasterPlane::Background)?;
+    delete_kitty_raster_layer(output, TerminalRasterPlane::Foreground)?;
+    output.write_all(b"\x1b[m\x1b[?2026l\x1b[?25h\x1b[<1u")?;
     output.write_all(TERMINAL_MODES_OFF)
 }
 
@@ -423,15 +425,15 @@ fn render_update(
     if update.clear {
         output.write_all(b"\x1b[m\x1b[2J")?;
     }
+    if let Some(layer) = &update.raster_layers.background {
+        write_kitty_raster_layer_update(output, layer, TerminalRasterPlane::Background)?;
+    }
     for (row, cells) in &update.rows {
         write!(output, "\x1b[{};1H", row.saturating_add(1))?;
         write_terminal_row(output, cells, style_cache, row_cache)?;
     }
-    if let Some(overlay) = &update.raster_overlay {
-        match overlay {
-            Some(overlay) => write_kitty_raster_overlay(output, overlay)?,
-            None => write!(output, "\x1b_Ga=d,d=I,i={KITTY_RASTER_IMAGE_ID},q=2\x1b\\")?,
-        }
+    if let Some(layer) = &update.raster_layers.foreground {
+        write_kitty_raster_layer_update(output, layer, TerminalRasterPlane::Foreground)?;
     }
     write!(output, "\x1b[{};{}H\x1b[?25h", update.cursor.1.saturating_add(1), update.cursor.0.saturating_add(1))?;
     Ok(())
@@ -475,12 +477,45 @@ fn write_terminal_row(output: &mut impl Write, row: &Arc<CellRow>, style_cache: 
     Ok(())
 }
 
-const KITTY_RASTER_IMAGE_ID: u32 = 0x5752_454e;
-const KITTY_RASTER_PLACEMENT_ID: u32 = 1;
+const KITTY_BACKGROUND_RASTER_IMAGE_ID: u32 = 0x5752_454e;
+const KITTY_FOREGROUND_RASTER_IMAGE_ID: u32 = 0x5752_454f;
 const KITTY_PAYLOAD_CHUNK_BYTES: usize = 4096;
 
-fn write_kitty_raster_overlay(output: &mut impl Write, overlay: &wren_view::RasterOverlay) -> Result<(), TerminalError> {
-    let rgb = rasterize_quads(overlay.width, overlay.height, overlay.background, &overlay.quads)?;
+#[derive(Clone, Copy)]
+enum TerminalRasterPlane {
+    Background,
+    Foreground,
+}
+
+impl TerminalRasterPlane {
+    const fn image_id(self) -> u32 {
+        match self {
+            Self::Background => KITTY_BACKGROUND_RASTER_IMAGE_ID,
+            Self::Foreground => KITTY_FOREGROUND_RASTER_IMAGE_ID,
+        }
+    }
+
+    const fn z_index(self) -> i8 {
+        match self {
+            Self::Background => -1,
+            Self::Foreground => 1,
+        }
+    }
+}
+
+fn write_kitty_raster_layer_update(output: &mut impl Write, layer: &Option<Arc<RasterLayer>>, plane: TerminalRasterPlane) -> Result<(), TerminalError> {
+    match layer {
+        Some(layer) => write_kitty_raster_layer(output, layer, plane),
+        None => delete_kitty_raster_layer(output, plane).map_err(TerminalError::Io),
+    }
+}
+
+fn delete_kitty_raster_layer(output: &mut impl Write, plane: TerminalRasterPlane) -> io::Result<()> {
+    write!(output, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", plane.image_id())
+}
+
+fn write_kitty_raster_layer(output: &mut impl Write, layer: &RasterLayer, plane: TerminalRasterPlane) -> Result<(), TerminalError> {
+    let rgb = rasterize_quads(layer.width, layer.height, layer.background, &layer.quads)?;
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(&rgb)?;
     let payload = encoder.finish()?;
@@ -493,8 +528,13 @@ fn write_kitty_raster_overlay(output: &mut impl Write, overlay: &wren_view::Rast
         if first {
             write!(
                 output,
-                "\x1b_Ga=T,f=24,o=z,s={},v={},i={KITTY_RASTER_IMAGE_ID},p={KITTY_RASTER_PLACEMENT_ID},c={},r={},C=1,z=-1,q=2,m={more};",
-                overlay.width, overlay.height, overlay.columns, overlay.rows,
+                "\x1b_Ga=T,f=24,o=z,s={},v={},i={},p=1,c={},r={},C=1,z={},q=2,m={more};",
+                layer.width,
+                layer.height,
+                plane.image_id(),
+                layer.columns,
+                layer.rows,
+                plane.z_index(),
             )?;
             first = false;
         } else {
@@ -857,7 +897,7 @@ mod tests {
         cleanup_terminal(&mut output).expect("cleanup");
         assert_eq!(
             output,
-            b"\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2027h\x1b[>5u\x1b_Ga=d,d=I,i=1465009486,q=2\x1b\\\x1b[m\x1b[?2026l\x1b[?25h\x1b[<1u\x1b[?2027l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l"
+            b"\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2027h\x1b[>5u\x1b_Ga=d,d=I,i=1465009486,q=2\x1b\\\x1b_Ga=d,d=I,i=1465009487,q=2\x1b\\\x1b[m\x1b[?2026l\x1b[?25h\x1b[<1u\x1b[?2027l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l"
         );
     }
 
@@ -899,8 +939,8 @@ mod tests {
     }
 
     #[test]
-    fn kitty_vector_overlay_uses_compressed_high_resolution_pixels() {
-        let overlay = std::sync::Arc::new(wren_view::RasterOverlay {
+    fn kitty_raster_layer_uses_compressed_high_resolution_pixels() {
+        let layer = std::sync::Arc::new(wren_view::RasterLayer {
             frame_id: 2,
             width: 12,
             height: 12,
@@ -912,17 +952,20 @@ mod tests {
         let mut output = Vec::new();
         render_update(
             &mut output,
-            &TerminalUpdate { raster_overlay: Some(Some(overlay)), ..TerminalUpdate::default() },
+            &TerminalUpdate {
+                raster_layers: wren_view::RasterLayerUpdates { background: Some(Some(layer)), ..wren_view::RasterLayerUpdates::default() },
+                ..TerminalUpdate::default()
+            },
             &mut StyleCache::default(),
             &mut TerminalRowCache::default(),
         )
-        .expect("render vector overlay");
+        .expect("render raster layer");
         assert!(output.windows(b"f=24,o=z,s=12,v=12".len()).any(|window| window == b"f=24,o=z,s=12,v=12"));
     }
 
     #[test]
-    fn negative_z_raster_does_not_suppress_terminal_text() {
-        let overlay = std::sync::Arc::new(wren_view::RasterOverlay {
+    fn explicit_raster_planes_surround_terminal_cells() {
+        let layer = std::sync::Arc::new(wren_view::RasterLayer {
             frame_id: 3,
             width: 6,
             height: 12,
@@ -941,14 +984,27 @@ mod tests {
         let mut output = Vec::new();
         render_update(
             &mut output,
-            &TerminalUpdate { rows: vec![(0, row)], raster_overlay: Some(Some(overlay)), ..TerminalUpdate::default() },
+            &TerminalUpdate {
+                rows: vec![(0, row)],
+                raster_layers: wren_view::RasterLayerUpdates { background: Some(Some(Arc::clone(&layer))), foreground: Some(Some(layer)) },
+                ..TerminalUpdate::default()
+            },
             &mut StyleCache::default(),
             &mut TerminalRowCache::default(),
         )
-        .expect("render text over vector overlay");
+        .expect("render explicit planes");
 
-        let text = output.iter().position(|byte| *byte == b'A').expect("foreground text");
-        let raster = output.windows(b"z=-1".len()).position(|window| window == b"z=-1").expect("negative z-index raster");
-        assert!(text < raster, "terminal text and its negative-z backing raster must share the synchronized update");
+        let background = output.windows(b"z=-1".len()).position(|window| window == b"z=-1").expect("background raster plane");
+        let cell_cursor = output[background..]
+            .windows(b"\x1b[1;1H".len())
+            .position(|window| window == b"\x1b[1;1H")
+            .map(|position| background + position)
+            .expect("cell-plane cursor");
+        let text = output[cell_cursor..].iter().position(|byte| *byte == b'A').map(|position| cell_cursor + position).expect("cell-plane text");
+        let foreground = output.windows(b"z=1".len()).position(|window| window == b"z=1").expect("foreground raster plane");
+        assert!(
+            background < cell_cursor && cell_cursor <= text && text < foreground,
+            "the renderer must serialize background, cells, and foreground in plane order"
+        );
     }
 }

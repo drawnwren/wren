@@ -2,6 +2,12 @@ use super::*;
 
 const GREP_PICKER_RESULT_LIMIT: usize = 10_000;
 
+fn workspace_path_label(path: &Path, workspace_root: &Path) -> String {
+    let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical_root = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    canonical_path.strip_prefix(&canonical_root).unwrap_or(&canonical_path).display().to_string()
+}
+
 fn launch_grep_picker_task(request: GrepPickerRequest) -> Result<GrepPickerTask> {
     let generation = request.generation;
     let query = request.query.clone();
@@ -138,10 +144,11 @@ impl App {
                     MenuOverlayRow { label: format!("{label}{}", if is_directory { "/" } else { "" }).into(), detail: detail.into(), source: None }
                 }
                 PickerItem::Location(entry) => MenuOverlayRow {
-                    label: format!("{}:{}:{}", entry.path.display(), entry.line, entry.column).into(),
+                    label: format!("{}:{}:{}", workspace_path_label(&entry.path, &workspace_root), entry.line, entry.column).into(),
                     detail: compact(&entry.text, 80).into(),
                     source: None,
                 },
+                PickerItem::Agent => MenuOverlayRow { label: "Oh My Pi".into(), detail: "agent terminal · running".into(), source: None },
             })
             .collect();
         Some(PickerOverlay {
@@ -160,13 +167,18 @@ impl App {
 
     fn selected_picker_target(&self) -> Option<(PathBuf, Option<QuickfixEntry>)> {
         let item = self.picker_items.get(self.picker_index)?;
-        Some((item.path().to_path_buf(), item.location().cloned()))
+        Some((item.path()?.to_path_buf(), item.location().cloned()))
     }
 
     pub(super) fn refresh_picker_preview(&mut self) {
         self.picker_preview_scroll = 0;
         self.picker_preview_highlight_line = None;
         self.picker_preview_decorations.clear();
+        if self.picker_items.get(self.picker_index) == Some(&PickerItem::Agent) {
+            self.picker_preview_title = "Oh My Pi".to_owned();
+            self.picker_preview = "Live embedded agent terminal. Press Enter to show and focus the pane.".to_owned();
+            return;
+        }
         let Some((path, selected_entry)) = self.selected_picker_target() else {
             self.picker_preview_title = "No preview".to_owned();
             self.picker_preview = "No matching entries".to_owned();
@@ -267,6 +279,7 @@ impl App {
             .chain(self.inactive.iter())
             .filter_map(|buffer| buffer.document.presentation_path())
             .map(|path| PickerItem::Path(path.to_path_buf()))
+            .chain(self.agent_terminal.is_some().then_some(PickerItem::Agent))
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             return self.set_message("no named buffers".to_owned());
@@ -522,6 +535,7 @@ impl App {
                 self.navigate_to_entry(&entry)?;
                 self.set_message(format!("{}:{}: {}", entry.line, entry.column, entry.text))
             }
+            PickerItem::Agent => self.open_agent_sidebar(),
         }
     }
 
@@ -567,14 +581,22 @@ impl App {
             return;
         };
         self.message = match selected {
-            PickerItem::Location(entry) => format!("[{}/{}] {}", self.picker_index + 1, self.picker_items.len(), entry.display()),
+            PickerItem::Location(entry) => format!(
+                "[{}/{}] {}:{}:{}  {}",
+                self.picker_index + 1,
+                self.picker_items.len(),
+                workspace_path_label(&entry.path, &self.workspace_root()),
+                entry.line,
+                entry.column,
+                compact(&entry.text, 80)
+            ),
             PickerItem::Path(path) => {
                 let nearby = self
                     .picker_items
                     .iter()
                     .skip(self.picker_index.saturating_add(1))
                     .take(3)
-                    .map(PickerItem::path)
+                    .filter_map(PickerItem::path)
                     .map(|path| path.display().to_string())
                     .collect::<Vec<_>>()
                     .join("  ");
@@ -586,6 +608,7 @@ impl App {
                     if nearby.is_empty() { String::new() } else { format!("  ·  {nearby}") }
                 )
             }
+            PickerItem::Agent => format!("[{}/{}] Oh My Pi · agent terminal", self.picker_index + 1, self.picker_items.len()),
         };
     }
 

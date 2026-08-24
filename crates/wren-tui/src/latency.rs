@@ -104,7 +104,10 @@ impl TerminalBackend for MeasuringBackend {
 }
 
 fn terminal_update_operations(update: &TerminalUpdate) -> usize {
-    2 + update.rows.len() + usize::from(update.clear) + usize::from(update.raster_overlay.is_some())
+    2 + update.rows.len()
+        + usize::from(update.clear)
+        + usize::from(update.raster_layers.background.is_some())
+        + usize::from(update.raster_layers.foreground.is_some())
 }
 
 struct TilingProbe {
@@ -206,14 +209,14 @@ impl TilingProbe {
         // clock, matching the allocation-returning `diff` baseline whose
         // result was dropped after its measured interval.
         self.diagnostic_update.rows.clear();
-        self.diagnostic_update.raster_overlay = None;
+        self.diagnostic_update.raster_layers = Default::default();
         let diff_started = Instant::now();
         diff_into(self.previous.as_ref(), &diagnostic, &mut self.diagnostic_update);
         let diff_nanos = elapsed_nanos(diff_started);
         let terminal_started = Instant::now();
         self.diagnostic_terminal.submit(&self.diagnostic_update)?;
         let terminal_write_nanos = elapsed_nanos(terminal_started);
-        anyhow::ensure!(diagnostic.raster_overlay.is_some(), "tiling performance sample did not render the startup tiling");
+        anyhow::ensure!(diagnostic.raster_layers.background.is_some(), "tiling performance sample did not render the startup tiling");
         self.samples.push(TilingPerformanceSample {
             scenario: scenario.into(),
             width,

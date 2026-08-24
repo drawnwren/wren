@@ -186,7 +186,10 @@ impl TerminalBackend for MeasuringBackend {
 }
 
 fn terminal_update_operations(update: &TerminalUpdate) -> usize {
-    2 + update.rows.len() + usize::from(update.clear) + usize::from(update.raster_overlay.is_some())
+    2 + update.rows.len()
+        + usize::from(update.clear)
+        + usize::from(update.raster_layers.background.is_some())
+        + usize::from(update.raster_layers.foreground.is_some())
 }
 
 struct TerminalLatency {

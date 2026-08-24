@@ -8,7 +8,7 @@ use wren_penrose::{Canvas, Palette, Point, RadialReveal, Shading, Tiling};
 use wren_view::CatppuccinFlavor;
 #[cfg(test)]
 use wren_view::CatppuccinPalette;
-use wren_view::{CatppuccinColor, DesiredGrid, EditorTheme, RasterBorder, RasterOverlay, RasterQuad};
+use wren_view::{CatppuccinColor, DesiredGrid, EditorTheme, RasterBorder, RasterLayer, RasterQuad};
 
 pub(super) const ANIMATION_FRAME_MILLIS: u64 = 83;
 pub(super) const ANIMATION_FRAME_PERIOD: Duration = Duration::from_millis(ANIMATION_FRAME_MILLIS);
@@ -109,7 +109,7 @@ impl StartupScreen {
                 border: Some(RasterBorder { color: edge_color, width: TILE_BORDER_WIDTH_PIXELS }),
             })
             .collect();
-        grid.raster_overlay = Some(Arc::new(RasterOverlay {
+        grid.raster_layers.background = Some(Arc::new(RasterLayer {
             frame_id: grid.epoch,
             width: grid.width.saturating_mul(GRAPHICS_SAMPLES_PER_CANVAS_UNIT),
             height: canvas.raster_height,
@@ -181,26 +181,33 @@ fn tiling_shading(theme: EditorTheme, canvas: Canvas, arc_origin_fraction: Point
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wren_view::CellRow;
+    use wren_view::{CellRow, RasterLayers};
 
     fn blank_grid(width: usize, height: usize) -> DesiredGrid {
-        DesiredGrid { epoch: 1, width, height, rows: (0..height).map(|_| Arc::new(CellRow::default())).collect(), cursor: (0, 0), raster_overlay: None }
+        DesiredGrid {
+            epoch: 1,
+            width,
+            height,
+            rows: (0..height).map(|_| Arc::new(CellRow::default())).collect(),
+            cursor: (0, 0),
+            raster_layers: RasterLayers::default(),
+        }
     }
 
     #[test]
     fn startup_screen_rebuilds_for_the_exact_canvas_size() {
         let mut screen = StartupScreen::default();
         let first = screen.paint(blank_grid(80, 24), Duration::ZERO, CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha));
-        let first_overlay = first.raster_overlay.expect("raster overlay");
-        assert_eq!((first_overlay.columns, first_overlay.rows), (80, 23));
-        assert_eq!((first_overlay.width, first_overlay.height), (480, 276));
+        let first_background = first.raster_layers.background.expect("background raster");
+        assert_eq!((first_background.columns, first_background.rows), (80, 23));
+        assert_eq!((first_background.width, first_background.height), (480, 276));
 
         let resized = screen.paint(blank_grid(43, 17), Duration::from_millis(500), CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha));
-        assert_eq!(resized.raster_overlay.as_ref().map(|overlay| (overlay.columns, overlay.rows)), Some((43, 16)));
+        assert_eq!(resized.raster_layers.background.as_ref().map(|layer| (layer.columns, layer.rows)), Some((43, 16)));
         assert_eq!(screen.canvas.as_ref().map(|canvas| (canvas.columns, canvas.raster_height)), Some((43, 192)));
 
         let restored = screen.paint(blank_grid(80, 24), Duration::from_millis(700), CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha));
-        assert_eq!(restored.raster_overlay.expect("restored overlay").columns, 80);
+        assert_eq!(restored.raster_layers.background.expect("restored background raster").columns, 80);
         assert_eq!(screen.canvas.as_ref().map(|canvas| (canvas.columns, canvas.raster_height)), Some((80, 276)));
     }
 
@@ -210,8 +217,8 @@ mod tests {
         let theme = CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha);
         let first = screen.paint(blank_grid(40, 12), Duration::from_secs(7), theme);
         let later = screen.paint(blank_grid(40, 12), Duration::from_millis(7_900), theme);
-        let first = first.raster_overlay.expect("first overlay");
-        let later = later.raster_overlay.expect("later overlay");
+        let first = first.raster_layers.background.expect("first background raster");
+        let later = later.raster_layers.background.expect("later background raster");
         assert_eq!((first.background, later.background), (theme.color(CatppuccinColor::Base), theme.color(CatppuccinColor::Base)));
         assert!(first.quads.is_empty());
         assert!(!later.quads.is_empty());
@@ -242,7 +249,7 @@ mod tests {
         let mut screen = StartupScreen::default();
         let _blank = screen.paint(blank_grid(40, 12), Duration::ZERO, CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha));
         let rendered = screen.paint(blank_grid(40, 12), Duration::from_secs(3), CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha));
-        let overlay = rendered.raster_overlay.expect("raster overlay");
+        let overlay = rendered.raster_layers.background.expect("background raster");
         assert_eq!((overlay.columns, overlay.rows), (40, 11));
         assert_eq!((overlay.width, overlay.height), (240, 132));
         assert_eq!(overlay.background, CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha).color(CatppuccinColor::Base));
@@ -266,7 +273,7 @@ mod tests {
         let mut screen = StartupScreen::default();
         let _blank = screen.paint(blank_grid(52, 114), Duration::ZERO, theme);
         let finished = screen.paint(blank_grid(52, 114), Duration::from_secs(3), theme);
-        assert!(!finished.raster_overlay.expect("narrow raster overlay").quads.is_empty());
+        assert!(!finished.raster_layers.background.expect("narrow background raster").quads.is_empty());
     }
 
     #[test]
@@ -275,7 +282,7 @@ mod tests {
         let mut screen = StartupScreen::from_seed(7);
         let _blank = screen.paint(blank_grid(80, 24), Duration::ZERO, theme);
         let rendered = screen.paint(blank_grid(80, 24), Duration::from_secs(3), theme);
-        let quads = &rendered.raster_overlay.expect("raster overlay").quads;
+        let quads = &rendered.raster_layers.background.expect("background raster").quads;
         let tiling = &screen.canvas.as_ref().expect("cached canvas").tiling;
         assert_eq!(quads.len(), tiling.tiles().len());
         for (quad, tile) in quads.iter().zip(tiling.tiles()) {
@@ -295,7 +302,7 @@ mod tests {
             screen.set_cell_height_to_width(cell_height_to_width);
             let _blank = screen.paint(blank_grid(columns, rows), Duration::ZERO, theme);
             let rendered = screen.paint(blank_grid(columns, rows), Duration::from_secs(3), theme);
-            let overlay = rendered.raster_overlay.expect("raster overlay");
+            let overlay = rendered.raster_layers.background.expect("background raster");
             let target_aspect = columns as f64 / ((rows - 1) as f64 * cell_height_to_width);
             let raster_aspect = overlay.width as f64 / overlay.height as f64;
             assert!((raster_aspect - target_aspect).abs() / target_aspect < 0.01);

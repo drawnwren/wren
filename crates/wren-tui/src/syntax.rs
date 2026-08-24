@@ -31,13 +31,9 @@ impl HighlightRule {
 }
 
 const HIGHLIGHT_RULES: &[HighlightRule] = &[
-    HighlightRule::new(
-        CatppuccinColor::Mauve,
-        &["conditional", "repeat", "exception", "type.qualifier", "type.definition", "storage", "storageclass"],
-        &["keyword"],
-        &[],
-    )
-    .attributes(1),
+    HighlightRule::new(CatppuccinColor::Mauve, &["conditional"], &[], &[]).attributes(2),
+    HighlightRule::new(CatppuccinColor::Mauve, &["repeat", "exception"], &["keyword"], &[]),
+    HighlightRule::new(CatppuccinColor::Yellow, &["type.qualifier", "type.definition", "storage", "storageclass"], &[], &[]),
     HighlightRule::new(CatppuccinColor::Overlay2, &[], &["comment"], &[]).attributes(2),
     HighlightRule::new(CatppuccinColor::Pink, &["include", "constant.macro", "function.macro"], &["preproc", "attribute", "decorator"], &[]),
     HighlightRule::new(CatppuccinColor::Sky, &["operator"], &[], &[]),
@@ -49,7 +45,7 @@ const HIGHLIGHT_RULES: &[HighlightRule] = &[
     HighlightRule::new(CatppuccinColor::Peach, &["boolean", "float"], &["number", "constant"], &[]),
     HighlightRule::new(CatppuccinColor::Mauve, &["type.builtin"], &[], &[]),
     HighlightRule::new(CatppuccinColor::Yellow, &["constructor"], &["type"], &[]),
-    HighlightRule::new(CatppuccinColor::Peach, &["function.builtin"], &[], &[]),
+    HighlightRule::new(CatppuccinColor::Blue, &["function.builtin"], &[], &[]),
     HighlightRule::new(CatppuccinColor::Blue, &["tag"], &["function", "method"], &[]),
     HighlightRule::new(CatppuccinColor::Pink, &["variable.parameter.builtin"], &[], &[]),
     HighlightRule::new(CatppuccinColor::Maroon, &["parameter"], &["variable.parameter"], &[]),
@@ -58,7 +54,8 @@ const HIGHLIGHT_RULES: &[HighlightRule] = &[
     HighlightRule::new(CatppuccinColor::Yellow, &["semantic.event"], &[], &[]),
     HighlightRule::new(CatppuccinColor::Pink, &["semantic.regexp"], &[], &[]),
     HighlightRule::new(CatppuccinColor::Blue, &["semantic.decorator"], &[], &[]),
-    HighlightRule::new(CatppuccinColor::Yellow, &["semantic.namespace", "tag.attribute", "namespace", "module", "module.builtin"], &[], &[]).attributes(2),
+    HighlightRule::new(CatppuccinColor::Blue, &["semantic.namespace"], &[], &[]).attributes(2),
+    HighlightRule::new(CatppuccinColor::Yellow, &["tag.attribute", "namespace", "module", "module.builtin"], &[], &[]).attributes(2),
     HighlightRule::new(CatppuccinColor::Red, &["variable.builtin"], &[], &[]),
     HighlightRule::new(CatppuccinColor::Mauve, &[], &["markup.heading"], &[]).attributes(1),
     HighlightRule::new(CatppuccinColor::Green, &[], &["markup.raw"], &[]).background(CatppuccinColor::Surface0),
@@ -73,7 +70,7 @@ pub(super) fn provider_decoration(span: HighlightSpan) -> DecorationSpan {
     DecorationSpan::new(span.range, provider_cell_style(&span.kind), span.priority)
 }
 
-pub(super) fn provider_decorations(spans: Vec<HighlightSpan>) -> Vec<DecorationSpan> {
+pub(super) fn provider_decorations(spans: impl IntoIterator<Item = HighlightSpan>) -> Vec<DecorationSpan> {
     let mut styles = HashMap::<Arc<str>, CellStyle>::new();
     spans
         .into_iter()
@@ -88,7 +85,7 @@ pub(super) fn provider_decorations(spans: Vec<HighlightSpan>) -> Vec<DecorationS
         .collect()
 }
 
-fn provider_cell_style(kind: &str) -> CellStyle {
+pub(super) fn provider_cell_style(kind: &str) -> CellStyle {
     let rule = HIGHLIGHT_RULES.iter().find(|rule| rule.matches(kind));
     let color = rule.map_or(CatppuccinColor::Text, |rule| rule.color);
     let attributes = rule.map_or(0, |rule| rule.attributes);

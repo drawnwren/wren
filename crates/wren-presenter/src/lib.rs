@@ -373,7 +373,7 @@ mod tests {
     }
 
     fn grid(epoch: u64) -> DesiredGrid {
-        DesiredGrid { epoch, width: 1, height: 1, rows: vec![Arc::new(CellRow::default())], cursor: (0, 0), raster_overlay: None }
+        DesiredGrid { epoch, width: 1, height: 1, rows: vec![Arc::new(CellRow::default())], cursor: (0, 0), raster_layers: Default::default() }
     }
 
     #[test]

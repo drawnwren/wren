@@ -14,6 +14,8 @@ use wren_engine::{EngineFrame, FrameText, FrameTextChange};
 pub use wren_types::RgbColor;
 use wren_types::{Bias, BufferId, DocumentRevision, Edit, TabId, Transaction, WindowId, ranges_overlap};
 
+const MAX_EXACT_VISUAL_SCAN_BYTES: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitAxis {
     Horizontal,
@@ -705,10 +707,12 @@ pub struct DesiredGrid {
     pub epoch: u64,
     pub width: usize,
     pub height: usize,
+    /// The terminal-cell plane. The terminal renderer always composites these
+    /// rows between the background and foreground raster planes.
     pub rows: Vec<Arc<CellRow>>,
     pub cursor: (usize, usize),
     #[serde(skip)]
-    pub raster_overlay: Option<Arc<RasterOverlay>>,
+    pub raster_layers: RasterLayers,
 }
 
 impl DesiredGrid {
@@ -733,10 +737,18 @@ impl DesiredGrid {
     }
 }
 
-/// A raster image or vector source that a capable terminal paints over cells.
-/// Text cells remain available as the portable fallback.
+/// Raster content surrounding the terminal-cell plane. Plane assignment is
+/// explicit here; callers never provide terminal-specific z-index values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RasterLayers {
+    pub background: Option<Arc<RasterLayer>>,
+    pub foreground: Option<Arc<RasterLayer>>,
+}
+
+/// A raster image or vector source painted into one explicit render plane.
+/// Terminal cells remain available as the portable fallback.
 #[derive(Debug, Clone)]
-pub struct RasterOverlay {
+pub struct RasterLayer {
     pub frame_id: u64,
     pub width: usize,
     pub height: usize,
@@ -759,13 +771,13 @@ pub struct RasterBorder {
     pub width: f32,
 }
 
-impl PartialEq for RasterOverlay {
+impl PartialEq for RasterLayer {
     fn eq(&self, other: &Self) -> bool {
         self.frame_id == other.frame_id && self.width == other.width && self.height == other.height && self.columns == other.columns && self.rows == other.rows
     }
 }
 
-impl Eq for RasterOverlay {}
+impl Eq for RasterLayer {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedEditorRender {
@@ -784,6 +796,7 @@ struct CachedEditorRender {
 struct EditorRenderSettings {
     width: usize,
     height: usize,
+    top_wrap_row: usize,
     tab_width: usize,
     line_numbers: bool,
     relative_numbers: bool,
@@ -844,9 +857,9 @@ impl CachedEditorRender {
     }
 
     fn matches_frame(&self, request: EditorRenderRequest<'_>, top_line: usize, settings: EditorRenderSettings, relative_cursor_line: Option<usize>) -> bool {
-        self.text.same_snapshot(&request.frame.text)
-            && self.decorations.as_ref() == request.decorations
-            && self.matches_context(request, top_line, settings, relative_cursor_line)
+        self.matches_context(request, top_line, settings, relative_cursor_line)
+            && self.text.same_snapshot(&request.frame.text)
+            && (request.shared.is_some_and(|shared| Arc::ptr_eq(&self.decorations, shared)) || self.decorations.as_ref() == request.decorations)
     }
 }
 
@@ -860,9 +873,18 @@ struct WorkspacePaneSource<'a> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TerminalUpdate {
     pub clear: bool,
+    /// Changed rows in the terminal-cell plane.
     pub rows: Vec<(usize, Arc<CellRow>)>,
-    pub raster_overlay: Option<Option<Arc<RasterOverlay>>>,
+    pub raster_layers: RasterLayerUpdates,
     pub cursor: (usize, usize),
+}
+
+/// Independent changes to the raster planes. `None` means unchanged while
+/// `Some(None)` removes the current layer from that plane.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RasterLayerUpdates {
+    pub background: Option<Option<Arc<RasterLayer>>>,
+    pub foreground: Option<Option<Arc<RasterLayer>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -870,6 +892,11 @@ pub struct ViewportLayout {
     pub width: usize,
     pub height: usize,
     pub top_line: usize,
+    /// Number of wrapped display rows hidden from the first logical line.
+    /// This is Vim's `skipcol` shape: long wrapped lines scroll vertically
+    /// without divorcing the cursor from the cells actually on screen.
+    top_wrap_row: usize,
+    requested_top_line: Option<usize>,
     pub tab_width: usize,
     scrolloff: usize,
     line_numbers: bool,
@@ -896,6 +923,8 @@ impl ViewportLayout {
             width,
             height,
             top_line: 0,
+            top_wrap_row: 0,
+            requested_top_line: None,
             tab_width: 4,
             scrolloff: 0,
             line_numbers: false,
@@ -1048,7 +1077,7 @@ impl ViewportLayout {
         let local_column = column.saturating_sub(rectangle.column).saturating_sub(gutter);
         let local_row = row.saturating_sub(rectangle.row);
         let start_byte = frame.text.byte_of_line(pane.top_line);
-        let byte = byte_at_visual_cell(&frame.text, start_byte, content_width, pane.tab_width, local_column, local_row)?;
+        let byte = byte_at_visual_cell(&frame.text, start_byte, content_width, pane.tab_width, local_column, local_row.saturating_add(pane.top_wrap_row))?;
         Some(EditorHit { window_id, buffer_id: window.buffer_id, byte })
     }
 
@@ -1057,13 +1086,110 @@ impl ViewportLayout {
         let cursor_line = frame.text.line_of_byte(cursor);
         let content_height = self.height.saturating_sub(reserved_rows).max(1);
         let margin = self.scrolloff.min(content_height.saturating_sub(1).checked_div(2).unwrap_or(0));
-        if cursor_line < self.top_line.saturating_add(margin) {
-            self.top_line = cursor_line.saturating_sub(margin);
-            self.epoch = self.epoch.saturating_add(1);
-        } else if cursor_line.saturating_add(margin) >= self.top_line + content_height {
-            self.top_line = cursor_line.saturating_add(margin).saturating_add(1).saturating_sub(content_height);
+        let width = self.width.saturating_sub(self.editor_gutter(self.width)).max(1);
+        let bottom = content_height.saturating_sub(margin).saturating_sub(1);
+        // The overwhelmingly common path is an unwrapped viewport already
+        // retained from the prior frame. Its row map is the authoritative
+        // display geometry, so cursor-only motion and same-line edits can
+        // prove visibility without rescanning every visible logical line.
+        if self.cached_unwrapped_cursor_row(frame, cursor_line, cursor, width).is_some_and(|row| row >= margin && row <= bottom) {
+            return;
+        }
+        // The client model tracks logical rows while this pane owns wrapped
+        // display rows. A distant/page motion can therefore request a logical
+        // top exactly one row before a prefetched, display-correct viewport.
+        // If the logical distance alone proves the cursor is outside the
+        // permitted screen band, adopt that retained viewport directly rather
+        // than rescanning the intervening document to rediscover it.
+        let logically_outside = cursor_line < self.top_line || cursor_line.saturating_sub(self.top_line) > bottom;
+        if logically_outside
+            && let Some((top_line, top_wrap_row, row)) = self.cached_unwrapped_cursor_view(frame, cursor_line, cursor, width)
+            && row >= margin
+            && row <= bottom
+        {
+            if self.top_line != top_line || self.top_wrap_row != top_wrap_row {
+                self.top_line = top_line;
+                self.top_wrap_row = top_wrap_row;
+                self.epoch = self.epoch.saturating_add(1);
+            }
+            return;
+        }
+        let screen_row = frame_cursor_screen_row(&frame.text, self.top_line, self.top_wrap_row, cursor_line, cursor, width, self.tab_width, content_height);
+        let target = match screen_row {
+            Some(row) if row >= margin && row <= bottom => return,
+            Some(row) if row < margin => margin,
+            Some(_) => bottom,
+            None if cursor_line >= self.top_line => bottom,
+            None => margin,
+        };
+        let (top_line, top_wrap_row) = frame_viewport_origin_for_cursor(&frame.text, cursor_line, cursor, target, width, self.tab_width);
+        if self.top_line != top_line || self.top_wrap_row != top_wrap_row {
+            self.top_line = top_line;
+            self.top_wrap_row = top_wrap_row;
             self.epoch = self.epoch.saturating_add(1);
         }
+    }
+
+    fn cached_unwrapped_cursor_row(&self, frame: &EngineFrame, cursor_line: usize, cursor_byte: usize, width: usize) -> Option<usize> {
+        let line_start = frame.text.byte_of_line(cursor_line);
+        let (_, cursor_wrap_row) = frame_cursor_visual_position(&frame.text, line_start..cursor_byte.max(line_start), width, 2, self.tab_width);
+        if cursor_wrap_row != 0 {
+            return None;
+        }
+        std::iter::once(self.cached_editor_render.as_ref())
+            .chain(self.cached_editor_viewports.iter().rev().map(|viewport| Some(&viewport.render)))
+            .flatten()
+            .filter(|cached| {
+                self.top_wrap_row == 0
+                    && cached.settings.top_wrap_row == 0
+                    && cached.settings.width == self.width
+                    && cached.settings.tab_width == self.tab_width
+            })
+            .filter(|cached| {
+                cached.text.same_snapshot(&frame.text)
+                    || frame.text.single_line_change_from(&cached.text).is_some_and(|change| {
+                        !cached.text.slice(change.old_start..change.old_end).contains('\n')
+                            && !frame.text.slice(change.new_start..change.new_end).contains('\n')
+                    })
+            })
+            .find_map(|cached| {
+                let top_row = cached.content_row_lines.iter().position(|line| *line == Some(self.top_line))?;
+                let cursor_row = cached.content_row_lines.iter().rposition(|line| *line == Some(cursor_line))?;
+                if cursor_row < top_row {
+                    return None;
+                }
+                cached.content_row_lines[top_row..=cursor_row]
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, line)| *line == Some(self.top_line.saturating_add(offset)))
+                    .then_some(cursor_row - top_row)
+            })
+    }
+
+    fn cached_unwrapped_cursor_view(&self, frame: &EngineFrame, cursor_line: usize, cursor_byte: usize, width: usize) -> Option<(usize, usize, usize)> {
+        let line_start = frame.text.byte_of_line(cursor_line);
+        let (_, cursor_wrap_row) = frame_cursor_visual_position(&frame.text, line_start..cursor_byte.max(line_start), width, 2, self.tab_width);
+        if cursor_wrap_row != 0 {
+            return None;
+        }
+        std::iter::once(self.cached_editor_render.as_ref())
+            .chain(self.cached_editor_viewports.iter().rev().map(|viewport| Some(&viewport.render)))
+            .flatten()
+            .filter(|cached| cached.settings.top_wrap_row == 0 && cached.settings.width == self.width && cached.settings.tab_width == self.tab_width)
+            .filter(|cached| cached.text.same_snapshot(&frame.text))
+            .filter_map(|cached| {
+                let top_row = cached.content_row_lines.iter().position(|line| *line == Some(cached.top_line))?;
+                let cursor_row = cached.content_row_lines.iter().rposition(|line| *line == Some(cursor_line))?;
+                if cursor_row < top_row {
+                    return None;
+                }
+                cached.content_row_lines[top_row..=cursor_row]
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, line)| *line == Some(cached.top_line.saturating_add(offset)))
+                    .then_some((cached.top_line, 0, cursor_row - top_row))
+            })
+            .min_by_key(|(top_line, _, _)| top_line.abs_diff(self.top_line))
     }
 
     #[cfg(any(test, feature = "benchmarking"))]
@@ -1150,6 +1276,9 @@ impl ViewportLayout {
     }
 
     fn repaint_cached_editor_line(&mut self, request: EditorRenderRequest<'_>) -> Option<DesiredGrid> {
+        if self.top_wrap_row > 0 {
+            return None;
+        }
         let cached = self.cached_editor_render.as_ref()?;
         let cursor_line = request.frame.text.line_of_byte(request.frame.cursor_byte);
         if cached.text.same_snapshot(&request.frame.text)
@@ -1209,7 +1338,7 @@ impl ViewportLayout {
     fn reuse_recent_editor_viewport(&mut self, request: EditorRenderRequest<'_>) -> bool {
         let cursor_line = request.frame.text.line_of_byte(request.frame.cursor_byte);
         let settings = self.editor_render_settings();
-        let Some(index) = self.cached_editor_viewports.iter().position(|viewport| {
+        let Some(index) = self.cached_editor_viewports.iter().rposition(|viewport| {
             viewport.rows.len() == self.height && viewport.render.matches_frame(request, self.top_line, settings, self.relative_numbers.then_some(cursor_line))
         }) else {
             return false;
@@ -1244,6 +1373,7 @@ impl ViewportLayout {
         EditorRenderSettings {
             width: self.width,
             height: self.height,
+            top_wrap_row: self.top_wrap_row,
             tab_width: self.tab_width,
             line_numbers: self.line_numbers,
             relative_numbers: self.relative_numbers,
@@ -1260,8 +1390,21 @@ impl ViewportLayout {
         line_decorations: &[LineDecoration],
         layout: EditorGridLayout,
     ) -> RenderedEditorContent {
-        let start_byte = frame.text.byte_of_line(self.top_line);
-        let mut builder = GridBuilder::new(self.width.saturating_sub(layout.gutter), layout.content_height, self.tab_width, start_byte, self.top_line);
+        let line_start = frame.text.byte_of_line(self.top_line);
+        let approximate_skip = self.top_wrap_row.saturating_mul(self.width.saturating_sub(layout.gutter).max(1));
+        let (start_byte, skip_rows) = if approximate_skip > MAX_EXACT_VISUAL_SCAN_BYTES {
+            let line_end = frame.text.byte_of_line(self.top_line.saturating_add(1));
+            (frame.text.floor_char_boundary(line_start.saturating_add(approximate_skip).min(line_end)), 0)
+        } else {
+            (line_start, self.top_wrap_row)
+        };
+        let mut builder =
+            GridBuilder::new_skipping(self.width.saturating_sub(layout.gutter), layout.content_height, self.tab_width, start_byte, self.top_line, skip_rows);
+        if start_byte > line_start
+            && let Some(first) = builder.row_lines.first_mut()
+        {
+            *first = None;
+        }
         let end_byte = frame.text.byte_of_line(self.top_line.saturating_add(layout.content_height));
         builder.push_frame_document(&frame.text, start_byte..end_byte, frame.cursor_byte, decorations);
         let mut row_lines = builder.row_lines.clone();
@@ -1273,13 +1416,28 @@ impl ViewportLayout {
         // In that case, keep the cursor in the same viewport coordinate space
         // as cached frames instead of falling back to the top-left cell.
         let mut cursor = builder.cursor.unwrap_or_else(|| {
-            frame_cursor_visual_position(
+            let cursor_line = frame.text.line_of_byte(frame.cursor_byte.min(frame.text.len()));
+            let row = frame_cursor_screen_row(
                 &frame.text,
-                start_byte..frame.cursor_byte.min(frame.text.len()).max(start_byte),
+                self.top_line,
+                self.top_wrap_row,
+                cursor_line,
+                frame.cursor_byte.min(frame.text.len()),
                 self.width.saturating_sub(layout.gutter).max(1),
-                layout.content_height,
                 self.tab_width,
+                layout.content_height,
             )
+            .unwrap_or(0)
+            .min(layout.content_height.saturating_sub(1));
+            let line_start = frame.text.byte_of_line(cursor_line);
+            let (column, _) = frame_cursor_visual_position(
+                &frame.text,
+                line_start..frame.cursor_byte.min(frame.text.len()).max(line_start),
+                self.width.saturating_sub(layout.gutter).max(1),
+                usize::MAX,
+                self.tab_width,
+            );
+            (column, row)
         });
         if layout.gutter > 0 {
             let cursor_line = frame.text.line_of_byte(frame.cursor_byte);
@@ -1324,6 +1482,9 @@ impl ViewportLayout {
     }
 
     fn reconcile_cached_editor(&mut self, request: EditorRenderRequest<'_>) -> Option<DesiredGrid> {
+        if self.top_wrap_row > 0 {
+            return None;
+        }
         if !self.editor_cache_is_compatible(request) {
             return None;
         }
@@ -1530,20 +1691,22 @@ impl ViewportLayout {
         // viewport coordinates sourced from the same rendered state.
         let retained_position = self.cached_editor_render.as_ref().and_then(|cached| {
             let cursor_line = frame.text.line_of_byte(cursor_byte);
-            let screen_row = cached.content_row_lines.iter().position(|line| *line == Some(cursor_line))?;
             let line_start = frame.text.byte_of_line(cursor_line);
-            let (column, wrapped_rows) = frame_cursor_visual_position(
-                &frame.text,
-                line_start..cursor_byte.max(line_start),
-                content_width,
-                content_height.saturating_sub(screen_row).max(1),
-                self.tab_width,
-            );
-            Some((column, screen_row.saturating_add(wrapped_rows).min(content_height.saturating_sub(1))))
+            let (column, cursor_wrap_row) =
+                frame_cursor_visual_position(&frame.text, line_start..cursor_byte.max(line_start), content_width, usize::MAX, self.tab_width);
+            let logical_row = cached.content_row_lines.iter().position(|line| *line == Some(cursor_line))?;
+            let screen_row = logical_row.saturating_add(cursor_wrap_row);
+            (screen_row < content_height).then_some((column, screen_row))
         });
         let (column, row) = retained_position.unwrap_or_else(|| {
-            let viewport_start = frame.text.byte_of_line(self.top_line);
-            frame_cursor_visual_position(&frame.text, viewport_start..cursor_byte.max(viewport_start), content_width, content_height, self.tab_width)
+            let cursor_line = frame.text.line_of_byte(cursor_byte);
+            let line_start = frame.text.byte_of_line(cursor_line);
+            let (column, _) = frame_cursor_visual_position(&frame.text, line_start..cursor_byte.max(line_start), content_width, usize::MAX, self.tab_width);
+            let row =
+                frame_cursor_screen_row(&frame.text, self.top_line, self.top_wrap_row, cursor_line, cursor_byte, content_width, self.tab_width, content_height)
+                    .unwrap_or(0)
+                    .min(content_height.saturating_sub(1));
+            (column, row)
         });
         let mut cursor = (column, row);
         cursor.0 = cursor.0.saturating_add(gutter);
@@ -1551,7 +1714,14 @@ impl ViewportLayout {
             cursor = self.prompt_cursor(label);
         }
         self.epoch = self.epoch.saturating_add(1);
-        DesiredGrid { epoch: self.epoch, width: self.width, height: self.height, rows: self.cached_rows.clone(), cursor, raster_overlay: None }
+        DesiredGrid {
+            epoch: self.epoch,
+            width: self.width,
+            height: self.height,
+            rows: self.cached_rows.clone(),
+            cursor,
+            raster_layers: RasterLayers::default(),
+        }
     }
 
     #[cfg(any(test, feature = "benchmarking"))]
@@ -1740,7 +1910,7 @@ impl ViewportLayout {
         rows.truncate(self.height);
         self.cached_rows.clone_from(&rows);
         self.epoch = self.epoch.saturating_add(1);
-        DesiredGrid { epoch: self.epoch, width: self.width, height: self.height, rows, cursor, raster_overlay: None }
+        DesiredGrid { epoch: self.epoch, width: self.width, height: self.height, rows, cursor, raster_layers: RasterLayers::default() }
     }
 
     fn render_workspace_pane(
@@ -1758,7 +1928,11 @@ impl ViewportLayout {
         if pane.width != pane_width || pane.height != pane_height {
             pane.resize(pane_width, pane_height);
         }
-        pane.top_line = top_line;
+        if pane.requested_top_line != Some(top_line) {
+            pane.requested_top_line = Some(top_line);
+            pane.top_line = top_line;
+            pane.top_wrap_row = 0;
+        }
         pane.tab_width = self.tab_width;
         pane.scrolloff = self.scrolloff;
         pane.line_numbers = self.line_numbers;
@@ -2129,7 +2303,7 @@ impl ViewportLayout {
         let width = grid.width;
         let height = grid.height;
         let cursor = grid.cursor;
-        let raster_overlay = grid.raster_overlay;
+        let raster_layers = grid.raster_layers;
         let mut rows = grid.rows;
         let row_index = self.height - 1;
         let row = self.cached_status_rows.iter().rev().find(|(cached, _)| cached == status).map(|(_, row)| Arc::clone(row)).unwrap_or_else(|| {
@@ -2163,7 +2337,7 @@ impl ViewportLayout {
             *target = row;
         }
         self.epoch = self.epoch.saturating_add(1);
-        DesiredGrid { epoch: self.epoch, width, height, rows, cursor, raster_overlay }
+        DesiredGrid { epoch: self.epoch, width, height, rows, cursor, raster_layers }
     }
 
     fn finish_overlay(&mut self, grid: DesiredGrid, rows: Vec<CellRow>, cursor: (usize, usize)) -> DesiredGrid {
@@ -2174,7 +2348,7 @@ impl ViewportLayout {
             height: grid.height,
             rows: rows.into_iter().map(Arc::new).collect(),
             cursor,
-            raster_overlay: grid.raster_overlay,
+            raster_layers: grid.raster_layers,
         }
     }
 }
@@ -2656,6 +2830,11 @@ fn draw_split_borders(tree: &SplitTree, column: usize, row: usize, width: usize,
 
 fn byte_at_visual_cell(text: &FrameText, document_start: usize, width: usize, tab_width: usize, target_column: usize, target_row: usize) -> Option<usize> {
     let start_line = text.line_of_byte(document_start);
+    let approximate_offset = target_row.saturating_mul(width.max(1)).saturating_add(target_column);
+    let first_line_end = text.byte_of_line(start_line.saturating_add(1));
+    if approximate_offset > MAX_EXACT_VISUAL_SCAN_BYTES && document_start.saturating_add(approximate_offset) < first_line_end {
+        return Some(text.floor_char_boundary(document_start.saturating_add(approximate_offset)));
+    }
     let end = text.byte_of_line(start_line.saturating_add(target_row).saturating_add(1));
     let visible = text.slice(document_start..end);
     let width = width.max(1);
@@ -2714,14 +2893,21 @@ struct GridBuilder {
     cursor: Option<(usize, usize)>,
     row_lines: Vec<Option<usize>>,
     logical_line: usize,
+    skip_rows: usize,
 }
 
 impl GridBuilder {
     fn new(width: usize, height: usize, tab_width: usize, document_start: usize, start_line: usize) -> Self {
+        Self::new_skipping(width, height, tab_width, document_start, start_line, 0)
+    }
+
+    fn new_skipping(width: usize, height: usize, tab_width: usize, document_start: usize, start_line: usize, skip_rows: usize) -> Self {
         let mut rows = Vec::with_capacity(height.max(1));
-        rows.push(CellRow { cells: Vec::with_capacity(width.min(256)) });
         let mut row_lines = Vec::with_capacity(height.max(1));
-        row_lines.push(Some(start_line));
+        if skip_rows == 0 {
+            rows.push(CellRow { cells: Vec::with_capacity(width.min(256)) });
+            row_lines.push(Some(start_line));
+        }
         Self {
             width: width.max(1),
             height: height.max(1),
@@ -2733,6 +2919,7 @@ impl GridBuilder {
             cursor: None,
             row_lines,
             logical_line: start_line,
+            skip_rows,
         }
     }
 
@@ -2808,7 +2995,7 @@ impl GridBuilder {
     }
 
     fn mark_cursor(&mut self, absolute_byte: usize, cursor_byte: usize) {
-        if absolute_byte == cursor_byte && self.row < self.height {
+        if absolute_byte == cursor_byte && self.skip_rows == 0 && self.row < self.height {
             self.cursor = Some((self.column, self.row));
         }
     }
@@ -2880,8 +3067,16 @@ impl GridBuilder {
     }
 
     fn next_row(&mut self, logical_line: Option<usize>) -> bool {
-        self.row += 1;
         self.column = 0;
+        if self.skip_rows > 0 {
+            self.skip_rows -= 1;
+            if self.skip_rows == 0 {
+                self.rows.push(CellRow { cells: Vec::with_capacity(self.width.min(256)) });
+                self.row_lines.push(logical_line);
+            }
+            return true;
+        }
+        self.row += 1;
         if self.row >= self.height {
             return false;
         }
@@ -3338,6 +3533,11 @@ fn frame_visual_line_rows_bounded(text: &FrameText, range: Range<usize>, width: 
 }
 
 fn frame_cursor_visual_position(text: &FrameText, range: Range<usize>, width: usize, height: usize, tab_width: usize) -> (usize, usize) {
+    let bytes = range.end.saturating_sub(range.start);
+    if bytes > MAX_EXACT_VISUAL_SCAN_BYTES {
+        let width = width.max(1);
+        return (bytes % width, (bytes / width).min(height.saturating_sub(1)));
+    }
     if !frame_range_is_simple_ascii(text, range.clone()) {
         let visible = text.slice(range);
         return cursor_visual_position(&visible, 0, visible.len(), width, height, tab_width);
@@ -3354,6 +3554,75 @@ fn frame_cursor_visual_position(text: &FrameText, range: Range<usize>, width: us
         std::ops::ControlFlow::Continue(())
     });
     (column.min(width.saturating_sub(1)), row.min(height.saturating_sub(1)))
+}
+
+fn frame_visual_line_rows_for_viewport(text: &FrameText, range: Range<usize>, width: usize, tab_width: usize) -> usize {
+    let bytes = range.end.saturating_sub(range.start);
+    if bytes > MAX_EXACT_VISUAL_SCAN_BYTES {
+        return bytes.div_ceil(width.max(1)).max(1);
+    }
+    frame_visual_line_rows_bounded(text, range, width, tab_width, usize::MAX)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_cursor_screen_row(
+    text: &FrameText,
+    top_line: usize,
+    top_wrap_row: usize,
+    cursor_line: usize,
+    cursor_byte: usize,
+    width: usize,
+    tab_width: usize,
+    height: usize,
+) -> Option<usize> {
+    if cursor_line < top_line {
+        return None;
+    }
+    let cursor_start = text.byte_of_line(cursor_line);
+    let (_, cursor_wrap_row) = frame_cursor_visual_position(text, cursor_start..cursor_byte.max(cursor_start), width, usize::MAX, tab_width);
+    if cursor_line == top_line {
+        return cursor_wrap_row.checked_sub(top_wrap_row);
+    }
+    let mut screen_row = 0_usize;
+    for line in top_line..cursor_line {
+        let range = logical_line_range(text, line);
+        let rows = frame_visual_line_rows_for_viewport(text, range, width, tab_width);
+        screen_row = screen_row.saturating_add(if line == top_line { rows.saturating_sub(top_wrap_row) } else { rows });
+        if screen_row >= height {
+            return Some(screen_row);
+        }
+    }
+    Some(screen_row.saturating_add(cursor_wrap_row))
+}
+
+fn frame_viewport_origin_for_cursor(
+    text: &FrameText,
+    cursor_line: usize,
+    cursor_byte: usize,
+    target_row: usize,
+    width: usize,
+    tab_width: usize,
+) -> (usize, usize) {
+    let cursor_start = text.byte_of_line(cursor_line);
+    let (_, cursor_wrap_row) = frame_cursor_visual_position(text, cursor_start..cursor_byte.max(cursor_start), width, usize::MAX, tab_width);
+    if cursor_wrap_row >= target_row {
+        return (cursor_line, cursor_wrap_row - target_row);
+    }
+    let mut top_line = cursor_line;
+    let mut remaining = target_row - cursor_wrap_row;
+    let mut top_wrap_row = 0;
+    while top_line > 0 && remaining > 0 {
+        let previous = top_line - 1;
+        let range = logical_line_range(text, previous);
+        let rows = frame_visual_line_rows_for_viewport(text, range, width, tab_width);
+        top_line = previous;
+        if rows > remaining {
+            top_wrap_row = rows - remaining;
+            break;
+        }
+        remaining -= rows;
+    }
+    (top_line, top_wrap_row)
 }
 
 fn frame_range_is_simple_ascii(text: &FrameText, range: Range<usize>) -> bool {
@@ -3440,12 +3709,9 @@ pub fn diff_into(previous: Option<&DesiredGrid>, desired: &DesiredGrid, update: 
     if update.rows.capacity() < desired.height {
         update.rows.reserve(desired.height - update.rows.capacity());
     }
-    // Kitty graphics with a negative z-index sit behind terminal cells. When
-    // the raster returns after a text overlay (for example, closing the file
-    // picker on the startup screen), the old text must be cleared even when
-    // the desired backing rows themselves are unchanged.
-    let raster_restored = previous.is_some_and(|old| old.raster_overlay.is_none() && desired.raster_overlay.is_some());
-    let full_refresh = previous.is_none_or(|old| old.width != desired.width || old.height != desired.height) || raster_restored;
+    // Cell and raster planes are deliberately diffed independently. Raster
+    // presence or dimensions must never suppress or force cell-plane work.
+    let full_refresh = previous.is_none_or(|old| old.width != desired.width || old.height != desired.height);
     if full_refresh {
         update.clear = true;
         let present_rows = desired.rows.len().min(desired.height);
@@ -3455,11 +3721,6 @@ pub fn diff_into(previous: Option<&DesiredGrid>, desired: &DesiredGrid, update: 
         for row_index in present_rows..desired.height {
             update.rows.push((row_index, Arc::default()));
         }
-        // A clear invalidates the terminal's raster state along with its cell
-        // grid, so the desired overlay must always be submitted again. Besides
-        // being the correct resize behavior, this avoids comparing overlays on
-        // the full-refresh hot path.
-        update.raster_overlay = Some(desired.raster_overlay.clone());
     } else if let Some(previous) = previous {
         for row_index in 0..desired.height {
             let row = desired.rows.get(row_index).cloned().unwrap_or_default();
@@ -3467,10 +3728,26 @@ pub fn diff_into(previous: Option<&DesiredGrid>, desired: &DesiredGrid, update: 
                 update.rows.push((row_index, row));
             }
         }
-        let previous_overlay = previous.raster_overlay.as_ref();
-        update.raster_overlay = (previous_overlay != desired.raster_overlay.as_ref()).then(|| desired.raster_overlay.clone());
     }
+    diff_raster_layers(previous.map(|grid| &grid.raster_layers), &desired.raster_layers, full_refresh, &mut update.raster_layers);
     update.cursor = (desired.cursor.0.min(desired.width.saturating_sub(1)), desired.cursor.1.min(desired.height.saturating_sub(1)));
+}
+
+fn diff_raster_layers(previous: Option<&RasterLayers>, desired: &RasterLayers, cell_plane_cleared: bool, update: &mut RasterLayerUpdates) {
+    if cell_plane_cleared {
+        // A terminal clear invalidates Kitty placements, so both desired
+        // raster planes must be restored without changing cell diff policy.
+        update.background = Some(desired.background.clone());
+        update.foreground = Some(desired.foreground.clone());
+        return;
+    }
+    let Some(previous) = previous else {
+        update.background = Some(desired.background.clone());
+        update.foreground = Some(desired.foreground.clone());
+        return;
+    };
+    update.background = (previous.background != desired.background).then(|| desired.background.clone());
+    update.foreground = (previous.foreground != desired.foreground).then(|| desired.foreground.clone());
 }
 
 #[cfg(test)]
@@ -3799,30 +4076,53 @@ mod tests {
         }));
     }
 
+    fn test_raster_layer(frame_id: u64) -> Arc<RasterLayer> {
+        Arc::new(RasterLayer { frame_id, width: 2, height: 2, columns: 2, rows: 1, background: RgbColor::new(0, 0, 0), quads: Arc::new(Vec::new()) })
+    }
+
     #[test]
-    fn raster_overlay_is_added_and_removed_by_the_grid_diff() {
-        let mut with_overlay = ViewportLayout::new(2, 2).desired_grid(&EngineFrame::new("", 0));
-        Arc::make_mut(&mut with_overlay.rows[0]).cells[0].grapheme = "A".into();
-        with_overlay.raster_overlay = Some(Arc::new(RasterOverlay {
-            frame_id: with_overlay.epoch,
-            width: 2,
-            height: 2,
-            columns: 2,
-            rows: 1,
-            background: RgbColor::new(0, 0, 0),
-            quads: Arc::new(Vec::new()),
-        }));
-        let initial = diff(None, &with_overlay);
-        assert!(matches!(initial.raster_overlay, Some(Some(_))));
-        assert!(initial.rows.iter().any(|(row, cells)| *row == 0 && cells.cells[0].grapheme.as_str() == "A"));
+    fn full_diff_submits_background_cells_and_foreground() {
+        let mut grid = ViewportLayout::new(2, 2).desired_grid(&EngineFrame::new("", 0));
+        Arc::make_mut(&mut grid.rows[0]).cells[0].grapheme = "A".into();
+        grid.raster_layers.background = Some(test_raster_layer(grid.epoch));
+        grid.raster_layers.foreground = Some(test_raster_layer(grid.epoch));
 
-        let mut without_overlay = with_overlay.clone();
-        without_overlay.raster_overlay = None;
-        assert_eq!(diff(Some(&with_overlay), &without_overlay).raster_overlay, Some(None));
+        let initial = diff(None, &grid);
+        assert!(matches!(initial.raster_layers.background, Some(Some(_))));
+        assert!(matches!(initial.raster_layers.foreground, Some(Some(_))));
+        assert_eq!(initial.rows[0].0, 0);
+        assert_eq!(initial.rows[0].1.cells[0].grapheme.as_str(), "A");
+    }
 
-        let restored = diff(Some(&without_overlay), &with_overlay);
-        assert!(restored.clear, "restoring a behind-text raster must erase stale terminal cells");
-        assert!(matches!(restored.raster_overlay, Some(Some(_))));
+    #[test]
+    fn background_plane_diffs_independently_from_the_cell_plane() {
+        let mut with_background = ViewportLayout::new(2, 2).desired_grid(&EngineFrame::new("", 0));
+        with_background.raster_layers.background = Some(test_raster_layer(with_background.epoch));
+
+        let mut without_background = with_background.clone();
+        without_background.raster_layers.background = None;
+        let removed = diff(Some(&with_background), &without_background);
+        assert!(!removed.clear);
+        assert!(removed.rows.is_empty());
+        assert_eq!(removed.raster_layers.background, Some(None));
+        assert_eq!(removed.raster_layers.foreground, None);
+
+        let restored = diff(Some(&without_background), &with_background);
+        assert!(!restored.clear, "restoring a background raster must not invalidate the cell plane");
+        assert!(restored.rows.is_empty(), "an unchanged cell plane must stay unchanged when a raster plane changes");
+        assert!(matches!(restored.raster_layers.background, Some(Some(_))));
+        assert_eq!(restored.raster_layers.foreground, None);
+    }
+
+    #[test]
+    fn foreground_plane_diffs_independently_from_background_and_cells() {
+        let without_foreground = ViewportLayout::new(2, 2).desired_grid(&EngineFrame::new("", 0));
+        let mut with_foreground = without_foreground.clone();
+        with_foreground.raster_layers.foreground = Some(test_raster_layer(with_foreground.epoch));
+        let foreground_added = diff(Some(&without_foreground), &with_foreground);
+        assert!(foreground_added.rows.is_empty());
+        assert_eq!(foreground_added.raster_layers.background, None);
+        assert!(matches!(foreground_added.raster_layers.foreground, Some(Some(_))));
     }
 
     #[test]
@@ -3864,6 +4164,43 @@ mod tests {
         let grid = layout.desired_grid(&EngineFrame::new(text.clone(), text.len()));
         assert!(grid.rows[0].text().starts_with("01 "));
         assert_eq!(grid.cursor, (3, 0));
+    }
+
+    #[test]
+    fn line_one_hundred_scrolls_inside_the_three_column_gutter() {
+        let text = FrameText::from(format!("{}line one hundred\n", "x\n".repeat(99)));
+        let cursor = text.byte_of_line(99);
+        let mut layout = ViewportLayout::new(24, 1);
+        layout.configure_dotfile_profile();
+        layout.top_line = 99;
+
+        let grid = layout.desired_grid(&EngineFrame::new(text, cursor));
+
+        assert!(grid.rows[0].text().starts_with("00 line one hundred"));
+        assert_eq!(grid.cursor, (3, 0));
+    }
+
+    #[test]
+    fn wrapped_line_end_scrolls_display_rows_and_keeps_cursor_on_its_cell() {
+        let text = FrameText::from("abcdefghijklmnopqrstuv");
+        let mut layout = ViewportLayout::new(9, 3);
+        layout.configure_dotfile_profile();
+        layout.ensure_cursor_visible(&EngineFrame::new(text.clone(), text.len() - 1), 0);
+
+        let at_end = layout.desired_grid(&EngineFrame::new(text.clone(), text.len() - 1));
+
+        assert_eq!(layout.top_line, 0);
+        assert_eq!(layout.top_wrap_row, 2);
+        assert!(at_end.rows[0].text().starts_with("   mnopqr"));
+        assert!(at_end.rows[1].text().starts_with("   stuv"));
+        assert_eq!(at_end.cursor, (6, 1));
+        assert_eq!(at_end.rows[at_end.cursor.1].cells[at_end.cursor.0].grapheme.as_str(), "v");
+
+        layout.ensure_cursor_visible(&EngineFrame::new(text.clone(), 0), 0);
+        let at_start = layout.desired_grid(&EngineFrame::new(text, 0));
+        assert_eq!(layout.top_wrap_row, 0);
+        assert!(at_start.rows[0].text().starts_with(" 1 abcdef"));
+        assert_eq!(at_start.cursor, (3, 0));
     }
 
     #[test]
@@ -4211,7 +4548,7 @@ mod tests {
             height: 3,
             rows: (0..3).map(|_| Arc::new(CellRow::default())).collect(),
             cursor: (0, 0),
-            raster_overlay: None,
+            raster_layers: RasterLayers::default(),
         };
         let first = layout.apply_status_overlay(base(), &status);
         let second = layout.apply_status_overlay(base(), &status);
