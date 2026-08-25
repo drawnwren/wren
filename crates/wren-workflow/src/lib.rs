@@ -1,5 +1,12 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod acp;
+
+pub use acp::{
+    AcpAuthMethod, AcpClient, AcpClientRequest, AcpCommandError, AcpDiffEvidence, AcpEvent, AcpInitialize, AcpLocation, AcpSessionInfo, AcpSessionUpdate,
+    AcpToolEvidence,
+};
+
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::Range;

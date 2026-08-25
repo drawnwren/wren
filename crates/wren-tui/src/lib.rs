@@ -54,13 +54,15 @@ use wren_types::{
 #[cfg(test)]
 use wren_view::CatppuccinPalette;
 use wren_view::{
-    AceJumpOverlay, AceJumpTarget, CatppuccinColor, CatppuccinFlavor, Cell as ViewCell, CellColor, CellRow, CellStyle, ClientViewModel, CompletionOverlay,
-    DebugOverlay, DebugPanel, DecorationSpan, DesiredGrid, EditorTheme, LineDecoration, MenuOverlayRow, PickerOverlay, RgbColor, SharedDecorations, SplitAxis,
-    StatusOverlay, StatusSegment, TerminalSidebar, TextPopup, ViewportLayout, WindowDirection,
+    AceJumpOverlay, AceJumpTarget, AgentSidebar, AgentSidebarLine, AgentSidebarLineKind, AgentSidebarStatus, AgentSidebarTab, CatppuccinColor,
+    CatppuccinFlavor, Cell as ViewCell, CellColor, CellRow, CellStyle, ClientViewModel, CompletionOverlay, DebugOverlay, DebugPanel, DecorationSpan,
+    DesiredGrid, EditorTheme, LineDecoration, MenuOverlayRow, PickerOverlay, RgbColor, SharedDecorations, SplitAxis, StatusOverlay, StatusSegment,
+    TerminalSidebar, TextPopup, ViewportLayout, WindowDirection,
 };
 use wren_workflow::{
-    GitHunk, LspClient, LspPosition, LspTextEdit, PtySession, TaskSpec as WorkflowTaskSpec, TaskSupervisor, TerminalColor, WorkflowError, git_hunks,
-    lower_lsp_text_edits, run_formatter_until_cancelled,
+    AcpClient, AcpClientRequest, AcpEvent, AcpInitialize, AcpLocation, AcpSessionInfo, AcpSessionUpdate, AcpToolEvidence, GitHunk, LspClient, LspPosition,
+    LspTextEdit, PtySession, TaskSpec as WorkflowTaskSpec, TaskSupervisor, TerminalColor, WorkflowError, git_hunks, lower_lsp_text_edits,
+    run_formatter_until_cancelled,
 };
 
 mod provider_worker;
@@ -109,8 +111,8 @@ mod app_terminal;
 mod latency;
 #[cfg(feature = "benchmarking")]
 pub use latency::{
-    ProductionLatencyReport, ProductionLatencySample, TilingPerformanceReport, TilingPerformanceSample, run_production_latency_probe,
-    run_tiling_performance_probe,
+    AgentPerformanceReport, AgentPerformanceSample, ProductionLatencyReport, ProductionLatencySample, TilingPerformanceReport, TilingPerformanceSample,
+    run_agent_performance_probe, run_production_latency_probe, run_tiling_performance_probe,
 };
 
 const HELP: &str = include_str!("help.txt");
@@ -200,6 +202,11 @@ fn run_editor(cli: &Cli) -> Result<()> {
             // neither continuous typing nor the physical-input clock delays
             // language-server availability.
             let _ = app.poll_lsp();
+            // ACP follows the same contract: it starts with the buffer, stays
+            // off the physical-input clock, and is integrated immediately
+            // after the foreground frame rather than waiting for typing to
+            // stop.
+            let _ = app.poll_agent_terminal();
         }
     }
     app.flush_wal()?;
@@ -916,7 +923,7 @@ impl PickerItem {
         match self {
             Self::Path(path) => path.to_string_lossy().into_owned(),
             Self::Location(entry) => entry.display(),
-            Self::Agent => "Oh My Pi omp agent terminal".to_owned(),
+            Self::Agent => "agent hub OMP ACP conversations".to_owned(),
         }
     }
 }
@@ -1152,7 +1159,7 @@ const NATIVE_COMMANDS: &[NativeCommand] = &[
         Ok(())
     }),
     NativeCommand::new("b", "picker.buffers", "buffers", CommandClass::Task, App::start_buffer_picker),
-    NativeCommand::new("a", "ai.chat", "Oh My Pi pane", CommandClass::Realtime, App::toggle_agent_sidebar),
+    NativeCommand::new("a", "ai.chat", "OMP/ACP agent hub", CommandClass::Realtime, App::toggle_agent_sidebar),
     NativeCommand::new("jj", "jump.ace", "visible character", CommandClass::Realtime, App::start_ace_jump),
     NativeCommand::new("f", "format.document", "format", CommandClass::Task, App::format_active_language),
     NativeCommand::new("ff", "picker.files", "files", CommandClass::Task, |app| app.start_file_picker("")),
@@ -1513,7 +1520,9 @@ struct App {
     root_workspace: PathBuf,
     workspace_folders: Vec<PathBuf>,
     debug_ui_visible: bool,
+    agent_hub: AgentHub,
     agent_terminal: Option<PtySession>,
+    agent_terminal_mode: bool,
     agent_sidebar_visible: bool,
     last_staged_patch: Option<Vec<u8>>,
     theme: EditorTheme,
@@ -1573,6 +1582,312 @@ enum AgentInputPrefix {
     None,
     TerminalEscape,
     Window,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum AgentRunState {
+    #[default]
+    Starting,
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Exited,
+}
+
+impl AgentRunState {
+    const fn sidebar(self) -> AgentSidebarStatus {
+        match self {
+            Self::Starting => AgentSidebarStatus::Starting,
+            Self::Idle => AgentSidebarStatus::Idle,
+            Self::Working => AgentSidebarStatus::Working,
+            Self::Blocked => AgentSidebarStatus::Blocked,
+            Self::Done => AgentSidebarStatus::Done,
+            Self::Exited => AgentSidebarStatus::Exited,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentTranscriptLine {
+    kind: AgentSidebarLineKind,
+    text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentReplayStepKind {
+    Reasoning,
+    Response,
+    Change,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentReplayStep {
+    kind: AgentReplayStepKind,
+    key: Option<Box<str>>,
+    title: String,
+    detail: String,
+    status: Option<Box<str>>,
+    location: Option<AcpLocation>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct AgentTurnReplay {
+    prompt: String,
+    prompt_message_id: Option<Box<str>>,
+    steps: Vec<AgentReplayStep>,
+    cursor: Option<usize>,
+    bytes: usize,
+}
+
+impl AgentTurnReplay {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_STEPS: usize = 512;
+    const MAX_STEP_BYTES: usize = 128 * 1024;
+
+    fn begin(&mut self, prompt: &str, message_id: Option<Box<str>>) {
+        self.prompt = bounded_agent_replay_text(prompt, Self::MAX_STEP_BYTES);
+        self.prompt_message_id = message_id;
+        self.steps.clear();
+        self.cursor = None;
+        self.bytes = self.prompt.len();
+    }
+
+    fn observe_user_message(&mut self, message_id: Option<Box<str>>, text: &str) {
+        let continues_prompt = message_id.is_some() && message_id == self.prompt_message_id && self.steps.is_empty();
+        if continues_prompt {
+            append_bounded_agent_replay_text(&mut self.prompt, text, Self::MAX_STEP_BYTES);
+            self.recount_and_bound();
+        } else {
+            self.begin(text, message_id);
+        }
+    }
+
+    fn append_message(&mut self, kind: AgentReplayStepKind, message_id: Option<Box<str>>, title: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let coalesces = self.steps.last().is_some_and(|step| step.kind == kind && step.key == message_id);
+        if coalesces {
+            if let Some(step) = self.steps.last_mut() {
+                append_bounded_agent_replay_text(&mut step.detail, text, Self::MAX_STEP_BYTES);
+            }
+        } else {
+            self.steps.push(AgentReplayStep {
+                kind,
+                key: message_id,
+                title: title.to_owned(),
+                detail: bounded_agent_replay_text(text, Self::MAX_STEP_BYTES),
+                status: None,
+                location: None,
+            });
+        }
+        self.recount_and_bound();
+    }
+
+    fn upsert_tool(&mut self, id: Box<str>, title: Option<&str>, kind: Option<&str>, status: Option<Box<str>>, detail: &str, location: Option<AcpLocation>) {
+        let index = self
+            .steps
+            .iter()
+            .rposition(|step| step.key.as_deref() == Some(id.as_ref()) && matches!(step.kind, AgentReplayStepKind::Change | AgentReplayStepKind::Tool));
+        let replay_kind = if matches!(kind, Some("edit" | "delete" | "move")) { AgentReplayStepKind::Change } else { AgentReplayStepKind::Tool };
+        if let Some(index) = index {
+            let step = &mut self.steps[index];
+            if let Some(title) = title {
+                step.title = bounded_agent_replay_text(title, Self::MAX_STEP_BYTES);
+            }
+            if kind.is_some() {
+                step.kind = replay_kind;
+            }
+            if status.is_some() {
+                step.status = status;
+            }
+            if !detail.is_empty() {
+                step.detail = bounded_agent_replay_text(detail, Self::MAX_STEP_BYTES);
+            }
+            if location.is_some() {
+                step.location = location;
+            }
+        } else {
+            self.steps.push(AgentReplayStep {
+                kind: replay_kind,
+                key: Some(id),
+                title: bounded_agent_replay_text(title.unwrap_or("Tool"), Self::MAX_STEP_BYTES),
+                detail: bounded_agent_replay_text(detail, Self::MAX_STEP_BYTES),
+                status,
+                location,
+            });
+        }
+        self.recount_and_bound();
+    }
+
+    fn back(&mut self) -> bool {
+        let Some(last) = self.steps.len().checked_sub(1) else {
+            return false;
+        };
+        self.cursor = Some(self.cursor.map_or(last, |cursor| cursor.saturating_sub(1)));
+        true
+    }
+
+    fn forward(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let next = cursor.saturating_add(1);
+        self.cursor = (next < self.steps.len()).then_some(next);
+        true
+    }
+
+    fn current(&self) -> Option<(usize, &AgentReplayStep)> {
+        self.cursor.and_then(|cursor| self.steps.get(cursor).map(|step| (cursor, step)))
+    }
+
+    fn current_reason(&self) -> Option<&str> {
+        let (cursor, step) = self.current()?;
+        if step.kind == AgentReplayStepKind::Reasoning {
+            return Some(step.detail.as_str());
+        }
+        self.steps[..cursor].iter().rev().find(|candidate| candidate.kind == AgentReplayStepKind::Reasoning).map(|candidate| candidate.detail.as_str())
+    }
+
+    fn recount_and_bound(&mut self) {
+        self.bytes = self.prompt.len().saturating_add(self.steps.iter().map(agent_replay_step_bytes).sum::<usize>());
+        while self.steps.len() > Self::MAX_STEPS || self.bytes > Self::MAX_BYTES {
+            if self.steps.is_empty() {
+                break;
+            }
+            let removed = self.steps.remove(0);
+            self.bytes = self.bytes.saturating_sub(agent_replay_step_bytes(&removed));
+            self.cursor = self.cursor.map(|cursor| cursor.saturating_sub(1));
+        }
+    }
+}
+
+fn agent_replay_step_bytes(step: &AgentReplayStep) -> usize {
+    step.title
+        .len()
+        .saturating_add(step.detail.len())
+        .saturating_add(step.key.as_deref().map_or(0, str::len))
+        .saturating_add(step.status.as_deref().map_or(0, str::len))
+}
+
+fn bounded_agent_replay_text(text: &str, limit: usize) -> String {
+    let mut output = String::new();
+    append_bounded_agent_replay_text(&mut output, text, limit);
+    output
+}
+
+fn append_bounded_agent_replay_text(output: &mut String, text: &str, limit: usize) {
+    let available = limit.saturating_sub(output.len());
+    let mut end = text.len().min(available);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.push_str(&text[..end]);
+}
+
+#[derive(Debug, Clone)]
+struct AgentSessionState {
+    id: Box<str>,
+    name: String,
+    title: String,
+    state: AgentRunState,
+    unread: bool,
+    transcript: Vec<AgentTranscriptLine>,
+    transcript_bytes: usize,
+    replay: AgentTurnReplay,
+    pending_location: Option<AcpLocation>,
+    config_options: serde_json::Value,
+}
+
+impl AgentSessionState {
+    fn new(id: Box<str>, name: String, config_options: serde_json::Value) -> Self {
+        Self {
+            title: name.clone(),
+            id,
+            name,
+            state: AgentRunState::Idle,
+            unread: false,
+            transcript: Vec::new(),
+            transcript_bytes: 0,
+            replay: AgentTurnReplay::default(),
+            pending_location: None,
+            config_options,
+        }
+    }
+
+    fn append(&mut self, kind: AgentSidebarLineKind, text: &str) {
+        const MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_TRANSCRIPT_LINES: usize = 4096;
+        if text.is_empty() {
+            return;
+        }
+        if self.transcript.last().is_some_and(|line| line.kind == kind) {
+            if let Some(last) = self.transcript.last_mut() {
+                last.text.push_str(text);
+            }
+        } else {
+            self.transcript.push(AgentTranscriptLine { kind, text: text.to_owned() });
+        }
+        self.transcript_bytes = self.transcript_bytes.saturating_add(text.len());
+        while self.transcript.len() > MAX_TRANSCRIPT_LINES || self.transcript_bytes > MAX_TRANSCRIPT_BYTES {
+            let removed = self.transcript.remove(0);
+            self.transcript_bytes = self.transcript_bytes.saturating_sub(removed.text.len());
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AgentPermissionOption {
+    id: Box<str>,
+    name: Box<str>,
+}
+
+#[derive(Debug, Clone)]
+struct AgentPermission {
+    request_id: serde_json::Value,
+    session_id: Box<str>,
+    title: Box<str>,
+    options: Vec<AgentPermissionOption>,
+}
+
+struct AgentHub {
+    client: Option<AcpClient>,
+    initialized: Option<AcpInitialize>,
+    sessions: Vec<AgentSessionState>,
+    stored_sessions: Vec<AcpSessionInfo>,
+    loading_sessions: BTreeSet<Box<str>>,
+    active: Option<usize>,
+    composer: String,
+    scroll_rows: usize,
+    follow: bool,
+    creating: bool,
+    create_when_ready: bool,
+    pending_permissions: Vec<AgentPermission>,
+    session_list_ready: bool,
+    next_name: usize,
+}
+
+impl Default for AgentHub {
+    fn default() -> Self {
+        Self {
+            client: None,
+            initialized: None,
+            sessions: Vec::new(),
+            stored_sessions: Vec::new(),
+            loading_sessions: BTreeSet::new(),
+            active: None,
+            composer: String::new(),
+            scroll_rows: 0,
+            follow: true,
+            creating: false,
+            create_when_ready: false,
+            pending_permissions: Vec::new(),
+            session_list_ready: false,
+            next_name: 1,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

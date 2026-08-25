@@ -453,7 +453,7 @@ fn leader_a_is_the_embedded_agent_terminal_binding() {
     let keymap = RuntimeKeymap::defaults();
     let binding = keymap.leader.get("a").expect("leader-a binding");
     assert!(std::ptr::fn_addr_eq(binding.execute, App::toggle_agent_sidebar as fn(&mut App) -> Result<()>));
-    assert_eq!(binding.description.as_ref(), "Oh My Pi pane");
+    assert_eq!(binding.description.as_ref(), "OMP/ACP agent hub");
 }
 
 #[test]
@@ -2438,6 +2438,7 @@ fn assert_bundled_language_profiles() {
         ("README.md", "markdown"),
         ("flake.nix", "nix"),
         ("index.php", "php"),
+        ("service.proto", "proto"),
         ("main.py", "python"),
         ("main.rb", "ruby"),
         ("main.rs", "rust"),
@@ -2502,6 +2503,24 @@ fn nix_file_has_tree_sitter_decorations_before_its_first_frame() {
     for needle in ["\"hello\"", "true", "# note"] {
         let start = text.find(needle).expect("Nix token");
         assert!(decorations.spans.iter().any(|span| span.range == (start..start + needle.len())), "missing first-frame Nix decoration for {needle:?}");
+    }
+}
+
+#[test]
+fn proto_file_has_tree_sitter_decorations_before_its_first_frame() {
+    let source = "syntax = \"proto3\";\nmessage Request { string name = 1; }\nservice Greeter { rpc SayHello(Request) returns (Response); }\n";
+    let (_directory, _path, app) = app_with_fixture("greeter.proto", source, None);
+    let decorations = app.decorations.get(&app.active.buffer_id).expect("first-frame syntax decorations");
+    assert_eq!(decorations.revision, app.active.editor.revision());
+    for (needle, expected_style) in [("message", CatppuccinColor::Mauve), ("Request", CatppuccinColor::Yellow), ("name", CatppuccinColor::Lavender)] {
+        let start = source.find(needle).expect("protobuf token");
+        assert!(
+            decorations
+                .spans
+                .iter()
+                .any(|span| { span.range == (start..start + needle.len()) && span.style.foreground == Some(CellColor::Theme(expected_style)) }),
+            "missing first-frame protobuf decoration for {needle:?}"
+        );
     }
 }
 
@@ -2807,6 +2826,232 @@ fn macro_raw_keys_and_introspection_ir_are_durable_client_state() {
     let ir: Vec<String> = serde_json::from_slice(&recording.lowered_ir).expect("macro introspection IR");
     assert_eq!(keys.len(), 3);
     assert_eq!(ir.len(), keys.len());
+}
+
+fn test_agent_session(id: &str, name: &str) -> AgentSessionState {
+    AgentSessionState::new(id.into(), name.to_owned(), serde_json::Value::Null)
+}
+
+fn sleeping_acp(directory: &Path) -> AcpClient {
+    AcpClient::start("sh", vec!["-c".into(), "sleep 5".into()], directory).expect("start inert ACP peer")
+}
+
+#[test]
+fn native_agents_send_multiline_prompts_and_switch_without_stopping_each_other() {
+    let mut app = App::open(None, None).expect("app");
+    app.agent_hub.client = Some(sleeping_acp(&app.root_workspace));
+    app.agent_hub.sessions = vec![test_agent_session("one", "A1"), test_agent_session("two", "A2")];
+    app.agent_hub.active = Some(0);
+    app.agent_sidebar_visible = true;
+    app.agent_terminal_mode = false;
+    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
+
+    app.test_input(TerminalInput::Key(TerminalKey::modified(TerminalKeyCode::Enter, Modifiers::SHIFT)));
+    app.test_input(TerminalInput::Key(terminal_character('q')));
+    assert_eq!(app.agent_hub.composer, "\nq", "Shift-Enter inserts a newline instead of sending");
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Enter)));
+    assert!(app.agent_hub.composer.is_empty());
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Working);
+
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
+    assert_eq!(app.agent_hub.active, Some(1));
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Working, "switching leaves the first agent running");
+    app.agent_hub.sessions[1].state = AgentRunState::Done;
+    app.agent_hub.sessions[1].unread = true;
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
+    assert!(app.agent_hub.sessions[1].unread, "focus alone does not acknowledge completion");
+    app.test_input(TerminalInput::Key(terminal_control('a')));
+    assert!(!app.agent_hub.sessions[1].unread);
+    assert_eq!(app.agent_hub.sessions[1].state, AgentRunState::Idle);
+    let sidebar = ViewportLayout::terminal_sidebar_column_for_size(app.viewport_columns, app.viewport_rows).expect("agent sidebar");
+    app.test_input(TerminalInput::click(sidebar + 2, 0));
+    assert_eq!(app.agent_hub.active, Some(0), "clicking the rendered A1 tab switches back to it");
+}
+
+fn replay_test_app() -> App {
+    let mut first = test_agent_session("one", "A1");
+    first.replay.begin("fix cursor ownership", None);
+    first.replay.append_message(AgentReplayStepKind::Reasoning, Some("why-1".into()), "Reasoning", "The viewport must remain derived from the active cursor.");
+    first.replay.upsert_tool(
+        "edit-1".into(),
+        Some("Edit cursor projection"),
+        Some("edit"),
+        Some("completed".into()),
+        "changed src/editor.rs\n@@ -1,1 +1,1 @@\n-old projection\n+cursor-owned projection",
+        None,
+    );
+    let mut second = test_agent_session("two", "A2");
+    second.replay.begin("explain the benchmark", None);
+    second.replay.append_message(AgentReplayStepKind::Response, Some("answer-2".into()), "Agent response", "The p99 remains below the hard gate.");
+
+    let mut app = App::open(None, None).expect("app");
+    app.agent_hub.sessions = vec![first, second];
+    app.agent_hub.active = Some(0);
+    app.agent_sidebar_visible = true;
+    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
+    app
+}
+
+fn assert_active_change_replay(app: &mut App) {
+    app.test_input(TerminalInput::Key(terminal_control('b')));
+    assert!(matches!(app.agent_hub.sessions[0].replay.current(), Some((1, AgentReplayStep { kind: AgentReplayStepKind::Change, .. }))));
+    let rendered = grid_text(&desired_frame(&mut dotfile_layout(app.viewport_columns, app.viewport_rows), app));
+    assert!(rendered.contains("fix cursor ownership"));
+    assert!(rendered.contains("why"));
+    assert!(rendered.contains("viewport must"));
+    assert!(rendered.contains("remain derived"));
+    assert!(rendered.contains("-old projection"));
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::PageDown)));
+    let scrolled = grid_text(&desired_frame(&mut dotfile_layout(app.viewport_columns, app.viewport_rows), app));
+    assert!(scrolled.contains("+cursor-owned"));
+    assert!(scrolled.contains("projection"));
+}
+
+fn assert_per_agent_replay_cursor(app: &mut App) {
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
+    assert_eq!(app.agent_hub.active, Some(1));
+    assert!(app.agent_hub.sessions[1].replay.current().is_none());
+    app.test_input(TerminalInput::Key(terminal_control('b')));
+    assert!(matches!(app.agent_hub.sessions[1].replay.current(), Some((0, AgentReplayStep { kind: AgentReplayStepKind::Response, .. }))));
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
+    assert!(app.agent_hub.sessions[0].replay.current().is_some(), "A1 keeps its replay position while A2 is inspected");
+    app.test_input(TerminalInput::Key(terminal_control('e')));
+    assert!(app.agent_hub.sessions[0].replay.current().is_none(), "forward from the newest step returns to live output");
+}
+
+#[test]
+fn acp_replay_is_latest_prompt_scoped_and_independent_for_each_agent() {
+    let mut app = replay_test_app();
+    assert_active_change_replay(&mut app);
+    assert_per_agent_replay_cursor(&mut app);
+    app.agent_hub.client = Some(sleeping_acp(&app.root_workspace));
+    app.agent_hub.composer = "newest prompt".to_owned();
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Enter)));
+    assert_eq!(app.agent_hub.sessions[0].replay.prompt, "newest prompt");
+    assert!(app.agent_hub.sessions[0].replay.steps.is_empty(), "a new prompt replaces the prior replay buffer");
+}
+
+#[test]
+fn acp_replay_keeps_the_newest_steps_within_its_hard_bounds() {
+    let mut replay = AgentTurnReplay::default();
+    replay.begin("bounded latest prompt", None);
+    for step in 0..(AgentTurnReplay::MAX_STEPS + 8) {
+        replay.append_message(AgentReplayStepKind::Response, Some(format!("response-{step}").into()), "Agent response", &format!("response {step}"));
+    }
+    assert_eq!(replay.steps.len(), AgentTurnReplay::MAX_STEPS);
+    assert!(!replay.steps.iter().any(|step| step.key.as_deref() == Some("response-0")));
+    assert!(replay.steps.iter().any(|step| step.key.as_deref() == Some("response-519")));
+
+    for step in 0..24 {
+        replay.upsert_tool(
+            format!("large-edit-{step}").into(),
+            Some("Edit large semantic change"),
+            Some("edit"),
+            Some("completed".into()),
+            &"x".repeat(AgentTurnReplay::MAX_STEP_BYTES),
+            None,
+        );
+    }
+    assert!(replay.steps.len() <= AgentTurnReplay::MAX_STEPS);
+    assert!(replay.bytes <= AgentTurnReplay::MAX_BYTES);
+    assert!(replay.steps.iter().any(|step| step.key.as_deref() == Some("large-edit-23")));
+    assert!(replay.back());
+    assert!(replay.current().is_some(), "bounded replay navigation always lands on a retained step");
+}
+
+fn poll_agent_until(app: &mut App, deadline: std::time::Instant, label: &str, ready: impl Fn(&App) -> bool) {
+    while !ready(app) {
+        app.poll_agent_terminal().expect("poll ACP agent");
+        assert!(std::time::Instant::now() < deadline, "{label} timed out");
+        thread::yield_now();
+    }
+}
+
+#[test]
+fn loading_an_agent_keeps_history_streamed_before_the_load_response() {
+    let directory = tempfile::tempdir().expect("temporary workspace");
+    let mut app = App::open(None, None).expect("app");
+    app.root_workspace = directory.path().to_path_buf();
+    let script = r#"
+IFS= read -r initialize
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"fake","title":"Fake","version":"1"},"authMethods":[],"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}}'
+IFS= read -r list
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessions":[{"sessionId":"stored","title":"Stored task"}]}}'
+IFS= read -r load
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stored","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"earlier question"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stored","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"earlier answer"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}'
+sleep 5
+"#;
+    app.start_agent_protocol_in("sh", vec!["-c".into(), script.into()]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    poll_agent_until(&mut app, deadline, "session list", |app| app.agent_hub.session_list_ready);
+    app.agent_sidebar_visible = true;
+    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
+    app.test_input(TerminalInput::Key(terminal_control('r')));
+    assert_eq!(app.agent_hub.sessions.len(), 1, "the loading tab exists before replay begins");
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Starting);
+
+    poll_agent_until(&mut app, deadline, "session load", |app| !app.agent_hub.loading_sessions.contains("stored"));
+    let transcript = app.agent_hub.sessions[0].transcript.iter().map(|line| line.text.as_str()).collect::<String>();
+    assert!(transcript.contains("earlier question"));
+    assert!(transcript.contains("earlier answer"));
+    assert_eq!(app.agent_hub.sessions[0].replay.prompt, "earlier question");
+    assert!(
+        matches!(app.agent_hub.sessions[0].replay.steps.as_slice(), [AgentReplayStep { kind: AgentReplayStepKind::Response, detail, .. }] if detail == "earlier answer")
+    );
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Idle);
+}
+
+#[test]
+fn native_agent_mouse_scroll_pauses_follow_and_explicit_jump_uses_acp_location() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let first = fixture_file(directory.path(), "first.rs", "fn first() {}\n");
+    let target = fixture_file(directory.path(), "target.rs", (1..=30).map(|line| format!("line {line}\n")).collect::<String>());
+    let mut app = App::open(Some(&first), None).expect("app");
+    app.root_workspace = directory.path().to_path_buf();
+    let mut session = test_agent_session("one", "A1");
+    session.pending_location = Some(AcpLocation { path: target.clone(), line: Some(20) });
+    session.append(AgentSidebarLineKind::Agent, &"output\n".repeat(80));
+    app.agent_hub.sessions.push(session);
+    app.agent_hub.active = Some(0);
+    app.agent_sidebar_visible = true;
+    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
+
+    app.test_input(TerminalInput::scroll(-4, 99, 4));
+    assert!(!app.agent_hub.follow);
+    assert_eq!(app.agent_hub.scroll_rows, 4);
+    app.test_input(TerminalInput::Key(terminal_control('o')));
+    assert!(app.active.document.presentation_path().is_some_and(|path| same_path(path, &target)));
+    assert_eq!(app.active.editor.primary_cursor(), app.active.editor.text().byte_of_line(19));
+    assert!(app.message.contains("target.rs"));
+    assert!(!app.message.contains(directory.path().to_string_lossy().as_ref()), "follow status uses a workspace-relative path");
+}
+
+#[test]
+fn simultaneous_agent_permissions_remain_bound_to_their_sessions() {
+    let mut app = App::open(None, None).expect("app");
+    app.agent_hub.client = Some(sleeping_acp(&app.root_workspace));
+    app.agent_hub.sessions = vec![test_agent_session("one", "A1"), test_agent_session("two", "A2")];
+    app.agent_hub.active = Some(0);
+    app.agent_sidebar_visible = true;
+    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
+    for (request, session) in [(1, "one"), (2, "two")] {
+        app.agent_hub.pending_permissions.push(AgentPermission {
+            request_id: serde_json::json!(request),
+            session_id: session.into(),
+            title: "Run command".into(),
+            options: vec![AgentPermissionOption { id: "allow_once".into(), name: "Allow once".into() }],
+        });
+    }
+
+    app.test_input(TerminalInput::Key(terminal_character('1')));
+    assert_eq!(app.agent_hub.pending_permissions.len(), 1);
+    assert_eq!(app.agent_hub.pending_permissions[0].session_id.as_ref(), "two");
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
+    app.test_input(TerminalInput::Key(terminal_character('1')));
+    assert!(app.agent_hub.pending_permissions.is_empty());
 }
 
 fn wait_for_task(app: &mut App) {

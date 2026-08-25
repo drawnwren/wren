@@ -781,7 +781,7 @@ impl App {
         if direction == WindowDirection::Right && self.agent_sidebar_visible && self.views.active_window().id == previous {
             self.input_focus = InputFocus::Agent(AgentInputPrefix::None);
             self.close_editor_popup();
-            return self.set_message("Oh My Pi window focused".to_owned());
+            return self.set_message("agent hub focused".to_owned());
         }
         self.activate_view_buffer()?;
         self.message.clear();

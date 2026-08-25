@@ -30,15 +30,31 @@ fn provider_is_a_restartable_process_failure_boundary() {
 
 #[test]
 fn provider_process_loads_nix_tree_sitter_without_runtime_installation() {
+    assert_process_highlights(
+        "nix",
+        "{ lib, ... }: let greeting = \"hello\"; in { enabled = lib.mkDefault true; } # note\n",
+        &[("lib", "variable.parameter"), ("enabled", "variable.member"), ("mkDefault", "function.call")],
+    );
+}
+
+#[test]
+fn provider_process_loads_proto_tree_sitter_without_runtime_installation() {
+    assert_process_highlights(
+        "proto",
+        "syntax = \"proto3\";\nmessage Request { string name = 1; }\nservice Greeter { rpc SayHello(Request) returns (Response); }\n",
+        &[("message", "keyword.type"), ("name", "property"), ("SayHello", "function.method")],
+    );
+}
+
+fn assert_process_highlights(language_id: &str, source: &str, expected: &[(&str, &str)]) {
     let executable = env!("CARGO_BIN_EXE_wren-client-providers");
     let mut supervisor = ProviderSupervisor::spawn_with_args(executable, std::iter::empty::<&str>()).expect("spawn provider");
-    let source = "{ lib, ... }: let greeting = \"hello\"; in { enabled = lib.mkDefault true; } # note\n";
     let document_id = DocumentId::new(7);
     let revision = DocumentRevision::new(0);
     assert!(matches!(
         supervisor
-            .request(&ProviderRequest::UpdateDocument { document_id, revision, text: source.into(), bundle: language_bundle("nix") })
-            .expect("load Nix document"),
+            .request(&ProviderRequest::UpdateDocument { document_id, revision, text: source.into(), bundle: language_bundle(language_id) })
+            .expect("load document"),
         ProviderResponse::Updated { .. }
     ));
     let ProviderResponse::Highlight(highlight) = supervisor
@@ -46,15 +62,15 @@ fn provider_process_loads_nix_tree_sitter_without_runtime_installation() {
             document_id,
             demand: ProviderDemand { revision, visible: std::iter::once(0..source.len()).collect(), near_viewport: Vec::new(), priority: Priority::Visible },
         })
-        .expect("highlight Nix document")
+        .expect("highlight document")
     else {
         panic!("unexpected provider response");
     };
-    for (needle, kind) in [("lib", "variable.parameter"), ("enabled", "variable.member"), ("mkDefault", "function.call")] {
-        let start = source.find(needle).expect("Nix token");
+    for &(needle, kind) in expected {
+        let start = source.find(needle).expect("sample token");
         assert!(
             highlight.spans.iter().any(|span| { span.range == (start..start + needle.len()) && span.kind.as_ref() == kind }),
-            "provider process did not classify {needle:?} as {kind}: {:?}",
+            "{language_id} provider process did not classify {needle:?} as {kind}: {:?}",
             highlight.spans
         );
     }

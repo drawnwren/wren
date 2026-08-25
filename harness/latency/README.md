@@ -16,6 +16,12 @@ microsecond worst-observed targets. The production workload also hard-gates
 large-file open below 500ms, first desired-frame construction below 5ms, and
 open through the first terminal write below 600ms. Desired grids use the same
 dotfile rendering profile as the runnable TUI.
+The same run hard-gates automatic ACP attachment from buffer open through ACP
+v1 initialization and session listing at one second. It also records 10,000
+native switches across six live agents with retained transcripts;
+switch-to-desired-frame must stay below 500µs p99 and 1ms maximum.
+Half of the agents render their bounded 512-step latest-prompt ACP replay while
+the others render live transcript tails, so replay cannot escape the same gate.
 Before each measured key, the harness fully presents that scenario's baseline;
 setup presentations are disclosed separately and excluded from input latency.
 Terminal samples include Termina serialization, must complete one-for-one, and

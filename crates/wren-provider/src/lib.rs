@@ -571,11 +571,7 @@ fn query_worker_count(text_len: usize) -> usize {
 }
 
 fn parse_tree_sitter(text: &str, language_id: &str, previous: Option<&Tree>) -> Option<Tree> {
-    use ast_grep_language::{LanguageExt, SupportLang};
-
-    let supported = language_id.parse::<SupportLang>().ok()?;
-    let language = supported.get_ts_language();
-    let canonical_id = BUNDLED_LANGUAGES.iter().find(|bundled| bundled.language == supported)?.id;
+    let (canonical_id, language) = bundled_tree_sitter_language(language_id)?;
     thread_local! {
         static PARSERS: RefCell<BTreeMap<&'static str, tree_sitter::Parser>> = const { RefCell::new(BTreeMap::new()) };
     }
@@ -593,10 +589,7 @@ fn parse_tree_sitter(text: &str, language_id: &str, previous: Option<&Tree>) -> 
 }
 
 fn query_tree_sitter_spans_for_tree(text: &str, language_id: &str, tree: &Tree, workers: usize) -> Option<Vec<HighlightSpan>> {
-    use ast_grep_language::{LanguageExt, SupportLang};
-
-    let supported = language_id.parse::<SupportLang>().ok()?;
-    let language = supported.get_ts_language();
+    let (_, language) = bundled_tree_sitter_language(language_id)?;
     let query = cached_highlight_query(language_id, &language)?;
     let root = tree.root_node();
     let ranges = query_worker_ranges(root, text.len(), workers);
@@ -627,10 +620,7 @@ fn query_tree_sitter_spans_for_tree(text: &str, language_id: &str, tree: &Tree, 
 /// parsed tree. Viewport demand is intentionally bounded, so keeping this
 /// serial avoids spinning up work whose scheduling cost exceeds the query.
 fn query_tree_sitter_spans_for_ranges(text: &str, language_id: &str, tree: &Tree, ranges: &[Range<usize>]) -> Option<Vec<HighlightSpan>> {
-    use ast_grep_language::{LanguageExt, SupportLang};
-
-    let supported = language_id.parse::<SupportLang>().ok()?;
-    let language = supported.get_ts_language();
+    let (_, language) = bundled_tree_sitter_language(language_id)?;
     let query = cached_highlight_query(language_id, &language)?;
     let root = tree.root_node();
     let mut spans = ranges
@@ -796,9 +786,26 @@ fn cached_highlight_query(language_id: &str, language: &tree_sitter::Language) -
 }
 
 struct BundledLanguage {
-    language: ast_grep_language::SupportLang,
+    parser: BundledParser,
     id: &'static str,
     query: &'static str,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BundledParser {
+    AstGrep(ast_grep_language::SupportLang),
+    Proto,
+}
+
+impl BundledParser {
+    fn language(self) -> tree_sitter::Language {
+        use ast_grep_language::LanguageExt as _;
+
+        match self {
+            Self::AstGrep(language) => language.get_ts_language(),
+            Self::Proto => tree_sitter_proto::LANGUAGE.into(),
+        }
+    }
 }
 
 const CPP_QUERY: &str = concat!(include_str!("../queries/c.scm"), "\n", include_str!("../queries/cpp.scm"));
@@ -816,44 +823,59 @@ const TSX_QUERY: &str = concat!(
     include_str!("../queries/tsx.scm")
 );
 const TYPESCRIPT_QUERY: &str = concat!(include_str!("../queries/ecma.scm"), "\n", include_str!("../queries/typescript.scm"));
+const PROTO_QUERY: &str = include_str!("../queries/proto.scm");
 
 const BUNDLED_LANGUAGES: &[BundledLanguage] = &[
-    BundledLanguage { language: ast_grep_language::SupportLang::Bash, id: "bash", query: include_str!("../queries/bash.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::C, id: "c", query: include_str!("../queries/c.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Cpp, id: "cpp", query: CPP_QUERY },
-    BundledLanguage { language: ast_grep_language::SupportLang::CSharp, id: "csharp", query: include_str!("../queries/c_sharp.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Css, id: "css", query: include_str!("../queries/css.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Dart, id: "dart", query: include_str!("../queries/dart.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Elixir, id: "elixir", query: include_str!("../queries/elixir.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Go, id: "go", query: include_str!("../queries/go.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Haskell, id: "haskell", query: include_str!("../queries/haskell.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Hcl, id: "hcl", query: include_str!("../queries/hcl.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Html, id: "html", query: HTML_QUERY },
-    BundledLanguage { language: ast_grep_language::SupportLang::Java, id: "java", query: include_str!("../queries/java.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::JavaScript, id: "javascript", query: JAVASCRIPT_QUERY },
-    BundledLanguage { language: ast_grep_language::SupportLang::Json, id: "json", query: include_str!("../queries/json.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Kotlin, id: "kotlin", query: include_str!("../queries/kotlin.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Lua, id: "lua", query: include_str!("../queries/lua.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Markdown, id: "markdown", query: include_str!("../queries/markdown.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Nix, id: "nix", query: include_str!("../queries/nix.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Php, id: "php", query: PHP_QUERY },
-    BundledLanguage { language: ast_grep_language::SupportLang::Python, id: "python", query: include_str!("../queries/python.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Ruby, id: "ruby", query: include_str!("../queries/ruby.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Rust, id: "rust", query: include_str!("../queries/rust.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Scala, id: "scala", query: include_str!("../queries/scala.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Solidity, id: "solidity", query: include_str!("../queries/solidity.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Swift, id: "swift", query: include_str!("../queries/swift.scm") },
-    BundledLanguage { language: ast_grep_language::SupportLang::Tsx, id: "tsx", query: TSX_QUERY },
-    BundledLanguage { language: ast_grep_language::SupportLang::TypeScript, id: "typescript", query: TYPESCRIPT_QUERY },
-    BundledLanguage { language: ast_grep_language::SupportLang::Yaml, id: "yaml", query: include_str!("../queries/yaml.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Bash), id: "bash", query: include_str!("../queries/bash.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::C), id: "c", query: include_str!("../queries/c.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Cpp), id: "cpp", query: CPP_QUERY },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::CSharp), id: "csharp", query: include_str!("../queries/c_sharp.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Css), id: "css", query: include_str!("../queries/css.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Dart), id: "dart", query: include_str!("../queries/dart.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Elixir), id: "elixir", query: include_str!("../queries/elixir.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Go), id: "go", query: include_str!("../queries/go.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Haskell), id: "haskell", query: include_str!("../queries/haskell.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Hcl), id: "hcl", query: include_str!("../queries/hcl.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Html), id: "html", query: HTML_QUERY },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Java), id: "java", query: include_str!("../queries/java.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::JavaScript), id: "javascript", query: JAVASCRIPT_QUERY },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Json), id: "json", query: include_str!("../queries/json.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Kotlin), id: "kotlin", query: include_str!("../queries/kotlin.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Lua), id: "lua", query: include_str!("../queries/lua.scm") },
+    BundledLanguage {
+        parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Markdown),
+        id: "markdown",
+        query: include_str!("../queries/markdown.scm"),
+    },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Nix), id: "nix", query: include_str!("../queries/nix.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Php), id: "php", query: PHP_QUERY },
+    BundledLanguage { parser: BundledParser::Proto, id: "proto", query: PROTO_QUERY },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Python), id: "python", query: include_str!("../queries/python.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Ruby), id: "ruby", query: include_str!("../queries/ruby.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Rust), id: "rust", query: include_str!("../queries/rust.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Scala), id: "scala", query: include_str!("../queries/scala.scm") },
+    BundledLanguage {
+        parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Solidity),
+        id: "solidity",
+        query: include_str!("../queries/solidity.scm"),
+    },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Swift), id: "swift", query: include_str!("../queries/swift.scm") },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Tsx), id: "tsx", query: TSX_QUERY },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::TypeScript), id: "typescript", query: TYPESCRIPT_QUERY },
+    BundledLanguage { parser: BundledParser::AstGrep(ast_grep_language::SupportLang::Yaml), id: "yaml", query: include_str!("../queries/yaml.scm") },
 ];
 
 fn highlight_query_source(language_id: &str) -> Option<(&'static str, &'static str)> {
     BUNDLED_LANGUAGES.iter().find(|language| language.id == language_id).map(|language| (language.id, language.query))
 }
 
+fn bundled_tree_sitter_language(language_id: &str) -> Option<(&'static str, tree_sitter::Language)> {
+    let bundled = BUNDLED_LANGUAGES.iter().find(|language| language.id == language_id)?;
+    Some((bundled.id, bundled.parser.language()))
+}
+
 fn support_language_id(language: ast_grep_language::SupportLang) -> &'static str {
-    BUNDLED_LANGUAGES.iter().find(|bundled| bundled.language == language).map_or("text", |bundled| bundled.id)
+    BUNDLED_LANGUAGES.iter().find(|bundled| bundled.parser == BundledParser::AstGrep(language)).map_or("text", |bundled| bundled.id)
 }
 
 fn satisfies_neovim_predicates(query: &Query, query_match: &QueryMatch<'_, '_>, text: &str) -> bool {
@@ -927,6 +949,7 @@ pub fn bundled_language_id(path: &Path) -> Option<&'static str> {
         "hxx" | "msg" => Some("cpp"),
         "lhs" => Some("haskell"),
         "phtml" => Some("php"),
+        "proto" => Some("proto"),
         _ => None,
     } {
         return Some(language);
@@ -1490,6 +1513,7 @@ mod tests {
             ("markdown", "# Heading\n\n`code`\n"),
             ("nix", "{ lib, ... }: let greeting = \"hello\"; in { programs.wren.enable = lib.mkDefault true; } # note\n"),
             ("php", "<?php function answer(): int { return 42; }\n"),
+            ("proto", "syntax = \"proto3\";\nmessage Request { string name = 1; }\nservice Greeter { rpc SayHello(Request) returns (Response); }\n"),
             ("python", "def answer() -> int:\n    return 42\n"),
             ("ruby", "def answer\n  42\nend\n"),
             ("rust", "fn answer() -> i32 { 42 }\n"),
@@ -1512,10 +1536,8 @@ mod tests {
 
     #[test]
     fn dotfile_queries_compile_strictly_for_primary_languages() {
-        use ast_grep_language::{LanguageExt, SupportLang};
-
-        for language_id in ["nix", "haskell", "rust", "typescript", "tsx", "c", "cpp"] {
-            let language = language_id.parse::<SupportLang>().unwrap_or_else(|_| panic!("missing parser for {language_id}")).get_ts_language();
+        for language_id in ["nix", "haskell", "rust", "typescript", "tsx", "c", "cpp", "proto"] {
+            let (_, language) = bundled_tree_sitter_language(language_id).unwrap_or_else(|| panic!("missing parser for {language_id}"));
             let (_, source) = highlight_query_source(language_id).unwrap_or_else(|| panic!("missing query for {language_id}"));
             Query::new(&language, source).unwrap_or_else(|error| panic!("{language_id} query is incompatible: {error}"));
         }
@@ -1555,6 +1577,7 @@ mod tests {
             ("types.cts", "typescript"),
             ("component.tsx", "tsx"),
             ("FLAKE.NIX", "nix"),
+            ("service.PROTO", "proto"),
         ] {
             assert_eq!(bundled_language_id(Path::new(path)), Some(expected), "wrong bundled grammar for {path}");
         }
@@ -1562,7 +1585,7 @@ mod tests {
     }
 
     #[test]
-    fn nix_haskell_typescript_and_c_have_tree_sitter_semantic_baselines() {
+    fn primary_languages_have_tree_sitter_semantic_baselines() {
         let cases = [
             (
                 "nix",
@@ -1572,6 +1595,11 @@ mod tests {
             ("haskell", "module Main where\nanswer :: Int\nanswer = 42\n", [("module", "keyword.import"), ("Int", "type"), ("42", "number")]),
             ("typescript", "interface User { name: string }\nconst answer = 42;\n", [("interface", "keyword.type"), ("User", "type"), ("42", "number")]),
             ("c", "struct User { int value; }; int answer(void) { return 42; }\n", [("struct", "keyword.type"), ("answer", "function"), ("42", "number")]),
+            (
+                "proto",
+                "syntax = \"proto3\";\nmessage Request { string name = 1; }\nservice Greeter { rpc SayHello(Request) returns (Response); }\n",
+                [("message", "keyword.type"), ("name", "property"), ("SayHello", "function.method")],
+            ),
         ];
         for (language, source, expected) in cases {
             assert_highlights(source, language, &expected);

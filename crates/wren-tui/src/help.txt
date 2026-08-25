@@ -20,7 +20,7 @@ DOTFILE KEYS:
     Space ff              fuzzy files   Space fb     file browser
     Space fr / Space fw   grep repo     Space b      buffers
     Space fo/fj/fd        oldfiles/jumps/diagnostics
-    Space a               embedded Oh My Pi terminal pane
+    Space a               native OMP/ACP agent hub
     Space jj              Ace jump to a visible character
     Space e               diagnostic    [d / ]d      diagnostic nav
     [c / ]c               Git hunk nav  Space g…     Git hunk actions
@@ -36,6 +36,13 @@ INSERT COMPLETION:
     Enter                 accept selected Ctrl-E      abort completion
     Ctrl-B/F              scroll completion documentation
 
+AGENT HUB:
+    Enter / Shift-Enter   send / newline    Tab / Ctrl-P switch agent
+    Ctrl-N / Ctrl-R       new / resume      Ctrl-C       cancel active
+    Ctrl-B / Ctrl-E       replay back / forward-to-live (per agent)
+    Ctrl-F / Ctrl-O       follow / source   Ctrl-A       acknowledge done
+    Ctrl-T                OMP auth terminal Ctrl-W a     return to agent hub
+
 EX COMMANDS:
     :w [FILE]   :q[!]   :wq   :x       save and quit
     :e[!] FILE                         edit another file
@@ -50,6 +57,6 @@ EX COMMANDS:
     :format PROGRAM [ARGS]              revision-safe formatter
     :Git                                 lazygit diff/status interface
     :Git ARGS    :Gwrite  :Gdiffsplit   direct and native Git commands
-    :Codex / :AvanteChat / :AvanteAsk   open/send to embedded Oh My Pi
+    :Codex / :AvanteChat / :AvanteAsk   open/send through the OMP agent hub
 
 Unsaved edits use a checksummed recovery WAL; undo history and oldfiles persist.

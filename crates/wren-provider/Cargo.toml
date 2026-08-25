@@ -17,6 +17,7 @@ ast-grep-language.workspace = true
 nucleo-matcher.workspace = true
 parking_lot.workspace = true
 tree-sitter.workspace = true
+tree-sitter-proto.workspace = true
 pollster.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -148,7 +148,11 @@ impl App {
                     detail: compact(&entry.text, 80).into(),
                     source: None,
                 },
-                PickerItem::Agent => MenuOverlayRow { label: "Oh My Pi".into(), detail: "agent terminal · running".into(), source: None },
+                PickerItem::Agent => MenuOverlayRow {
+                    label: "Agent Hub".into(),
+                    detail: format!("{} live · {} history", self.agent_hub.sessions.len(), self.agent_hub.stored_sessions.len()).into(),
+                    source: None,
+                },
             })
             .collect();
         Some(PickerOverlay {
@@ -175,8 +179,8 @@ impl App {
         self.picker_preview_highlight_line = None;
         self.picker_preview_decorations.clear();
         if self.picker_items.get(self.picker_index) == Some(&PickerItem::Agent) {
-            self.picker_preview_title = "Oh My Pi".to_owned();
-            self.picker_preview = "Live embedded agent terminal. Press Enter to show and focus the pane.".to_owned();
+            self.picker_preview_title = "Agent Hub".to_owned();
+            self.picker_preview = "Live OMP agents attached through ACP. Press Enter to focus; Tab switches agents and Ctrl-N creates one.".to_owned();
             return;
         }
         let Some((path, selected_entry)) = self.selected_picker_target() else {
@@ -279,7 +283,7 @@ impl App {
             .chain(self.inactive.iter())
             .filter_map(|buffer| buffer.document.presentation_path())
             .map(|path| PickerItem::Path(path.to_path_buf()))
-            .chain(self.agent_terminal.is_some().then_some(PickerItem::Agent))
+            .chain((self.agent_terminal.is_some() || self.agent_hub.client.is_some() || !self.agent_hub.sessions.is_empty()).then_some(PickerItem::Agent))
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             return self.set_message("no named buffers".to_owned());
@@ -608,7 +612,7 @@ impl App {
                     if nearby.is_empty() { String::new() } else { format!("  ·  {nearby}") }
                 )
             }
-            PickerItem::Agent => format!("[{}/{}] Oh My Pi · agent terminal", self.picker_index + 1, self.picker_items.len()),
+            PickerItem::Agent => format!("[{}/{}] Agent Hub · {} live", self.picker_index + 1, self.picker_items.len(), self.agent_hub.sessions.len()),
         };
     }
 

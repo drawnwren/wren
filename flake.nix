@@ -38,6 +38,7 @@
                   ".wgsl"
                   ".wit"
                 ];
+                vendoredProtoGrammar = pkgs.lib.hasInfix "/vendor/tree-sitter-proto/" sourcePath;
                 checkAsset = pkgs.lib.any (suffix: pkgs.lib.hasSuffix suffix sourcePath) [
                   "/crates/wren-extension/src/spike.wat"
                   "/crates/wren-tui/src/help.txt"
@@ -47,7 +48,7 @@
                 ] || pkgs.lib.hasInfix "/crates/wren-tui/tests/fixtures/" sourcePath
                   || pkgs.lib.hasInfix "/harness/conformance/goldens/" sourcePath;
               in
-                craneLib.filterCargoSources path type || cargoAsset || checkAsset;
+                craneLib.filterCargoSources path type || cargoAsset || vendoredProtoGrammar || checkAsset;
           };
           oracle = pkgs.neovim;
           # Wren's language profiles are expected to work from the installed

@@ -21,6 +21,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 ast-grep-core = "0.45"
 ast-grep-language = "0.45"
 tree-sitter = "0.26"
+tree-sitter-proto = { path = "vendor/tree-sitter-proto" }
 portable-pty = "0.9"
 pollster = "1"
 qos-threads = "0.1.3"

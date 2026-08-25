@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use wren_presenter::{PresentationObserver, Presenter};
 use wren_term::{KernelTerminalWriteProbe, KernelTerminalWriter, TerminaBackend, TerminalBackend, TerminalError, TerminalInput, TerminalKey, TerminalKeyCode};
 use wren_types::Modifiers;
-use wren_view::{CatppuccinColor, CellColor, DesiredGrid, TerminalUpdate, ViewportLayout, diff_into};
+use wren_view::{AgentSidebarLineKind, CatppuccinColor, CellColor, DesiredGrid, TerminalUpdate, ViewportLayout, diff_into};
+use wren_workflow::{AcpClient, AcpEvent};
 
 use super::{
-    App, BufferDecorations, LanguageServerInvocation, QuickfixEntry, SearchDirection, Severity, StartupScreen, desired_frame, poll_app_work,
-    poll_app_work_before_frame,
+    AgentInputPrefix, AgentReplayStepKind, AgentSessionState, App, BufferDecorations, InputFocus, LanguageServerInvocation, LocalDocument, QuickfixEntry,
+    SearchDirection, Severity, StartupScreen, desired_frame, poll_app_work, poll_app_work_before_frame,
 };
 
 const WIDTH: usize = 120;
@@ -48,6 +49,9 @@ pub struct ProductionLatencyReport {
     pub open_to_first_terminal_write_nanos: u64,
     pub lsp_start_nanos: u64,
     pub lsp_ready_nanos: u64,
+    pub acp_start_nanos: u64,
+    pub acp_ready_nanos: u64,
+    pub acp_list_ready_nanos: u64,
     pub terminal_write_boundary: Box<str>,
     pub setup_presentations: u64,
     pub published_frames: u64,
@@ -82,6 +86,27 @@ pub struct TilingPerformanceReport {
     pub graphics_protocol: Box<str>,
     pub terminal_write_boundary: Box<str>,
     pub samples: Vec<TilingPerformanceSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPerformanceSample {
+    pub input_nanos: u64,
+    pub desired_frame_nanos: u64,
+    pub input_to_desired_frame_nanos: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPerformanceReport {
+    pub schema: u64,
+    pub workload: Box<str>,
+    pub requested_iterations: u64,
+    pub live_agents: usize,
+    pub transcript_lines_per_agent: usize,
+    pub replay_steps_per_agent: usize,
+    pub acp_handle_start_nanos: u64,
+    pub acp_initialize_nanos: u64,
+    pub acp_list_ready_nanos: u64,
+    pub samples: Vec<AgentPerformanceSample>,
 }
 
 struct MeasuringBackend {
@@ -292,6 +317,108 @@ pub fn run_tiling_performance_probe(iterations: u64) -> Result<TilingPerformance
     })
 }
 
+/// Bounds both sides of the native agent architecture: an actual ACP stdio
+/// subprocess handshake, and repeated foreground switching/rendering while
+/// several independent transcripts remain live. The caller supplies a
+/// deterministic ACP host executable so CI measures Wren rather than network
+/// credentials or a model provider.
+pub fn run_agent_performance_probe(iterations: u64, acp_program: &Path, acp_arguments: Vec<Box<str>>) -> Result<AgentPerformanceReport> {
+    let iterations = iterations.max(1);
+    let directory = tempfile::tempdir().context("agent performance workspace")?;
+    let startup_clock = Instant::now();
+    let client = AcpClient::start(acp_program, acp_arguments, directory.path()).context("start benchmark ACP host")?;
+    let acp_handle_start_nanos = elapsed_nanos(startup_clock);
+    let deadline = startup_clock + Duration::from_secs(5);
+    let mut acp_initialize_nanos = None;
+    let mut acp_list_ready_nanos = None;
+    while acp_list_ready_nanos.is_none() && Instant::now() < deadline {
+        match client.try_recv() {
+            Ok(AcpEvent::Initialized(info)) => {
+                anyhow::ensure!(info.protocol_version == 1, "benchmark ACP host negotiated protocol {}", info.protocol_version);
+                acp_initialize_nanos = Some(elapsed_nanos(startup_clock));
+                client.list_sessions(Some(directory.path().to_path_buf()), None)?;
+            }
+            Ok(AcpEvent::SessionsListed { .. }) => acp_list_ready_nanos = Some(elapsed_nanos(startup_clock)),
+            Ok(AcpEvent::ProtocolError(error)) => anyhow::bail!("benchmark ACP host: {error}"),
+            Ok(_) | Err(mpsc::TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+            Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("benchmark ACP host disconnected"),
+        }
+    }
+    let acp_initialize_nanos = acp_initialize_nanos.context("benchmark ACP initialize timed out")?;
+    let acp_list_ready_nanos = acp_list_ready_nanos.context("benchmark ACP session list timed out")?;
+
+    const LIVE_AGENTS: usize = 6;
+    const TRANSCRIPT_LINES: usize = 4096;
+    const REPLAY_STEPS: usize = 512;
+    let (document, opened) = LocalDocument::unnamed();
+    let mut app = App::from_opened(document, opened, None, None).context("open benchmark agent app")?;
+    app.viewport_rows = HEIGHT;
+    app.viewport_columns = WIDTH;
+    app.agent_sidebar_visible = true;
+    app.agent_terminal_mode = false;
+    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
+    for index in 0..LIVE_AGENTS {
+        let mut session = AgentSessionState::new(format!("benchmark-{index}").into(), format!("A{}", index + 1), serde_json::Value::Null);
+        for line in 0..TRANSCRIPT_LINES {
+            let kind = match line % 4 {
+                0 => AgentSidebarLineKind::User,
+                1 | 2 => AgentSidebarLineKind::Agent,
+                _ => AgentSidebarLineKind::Tool,
+            };
+            session.append(kind, &format!("bounded transcript line {line}: src/module_{index}.rs\n"));
+        }
+        session.replay.begin(&format!("benchmark latest prompt for agent {index}"), None);
+        for step in 0..(REPLAY_STEPS / 2) {
+            session.replay.append_message(
+                AgentReplayStepKind::Reasoning,
+                Some(format!("reason-{index}-{step}").into()),
+                "Reasoning",
+                &format!("preserve semantic ownership before change {step}"),
+            );
+            session.replay.upsert_tool(
+                format!("edit-{index}-{step}").into(),
+                Some("Edit benchmark source"),
+                Some("edit"),
+                Some("completed".into()),
+                &format!("changed src/module_{index}.rs\n@@ -{step},1 +{step},1 @@\n-old\n+new"),
+                None,
+            );
+        }
+        if index % 2 == 0 {
+            session.replay.cursor = session.replay.steps.len().checked_sub(1);
+        }
+        app.agent_hub.sessions.push(session);
+    }
+    app.agent_hub.active = Some(0);
+    let mut layout = ViewportLayout::new(WIDTH, HEIGHT);
+    layout.configure_dotfile_profile();
+    app.resize_terminal(HEIGHT, WIDTH);
+    let _ = std::hint::black_box(desired_frame(&mut layout, &app));
+
+    let mut samples = Vec::with_capacity(usize::try_from(iterations).unwrap_or(usize::MAX).min(1_000_000));
+    for _ in 0..iterations {
+        let started = Instant::now();
+        app.handle_input(terminal_key(TerminalKeyCode::Tab, false))?;
+        let input_nanos = elapsed_nanos(started);
+        let frame_started = Instant::now();
+        let _ = std::hint::black_box(desired_frame(&mut layout, &app));
+        let desired_frame_nanos = elapsed_nanos(frame_started);
+        samples.push(AgentPerformanceSample { input_nanos, desired_frame_nanos, input_to_desired_frame_nanos: elapsed_nanos(started) });
+    }
+    Ok(AgentPerformanceReport {
+        schema: 1,
+        workload: "native_multi_agent_acp_start_switch_transcript_and_latest_turn_replay_render".into(),
+        requested_iterations: iterations,
+        live_agents: LIVE_AGENTS,
+        transcript_lines_per_agent: TRANSCRIPT_LINES,
+        replay_steps_per_agent: REPLAY_STEPS,
+        acp_handle_start_nanos,
+        acp_initialize_nanos,
+        acp_list_ready_nanos,
+        samples,
+    })
+}
+
 fn elapsed_nanos(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX).max(1)
 }
@@ -314,6 +441,9 @@ struct Probe {
     lsp_clock: Instant,
     lsp_start_nanos: Option<u64>,
     lsp_ready_nanos: Option<u64>,
+    acp_start_nanos: Option<u64>,
+    acp_ready_nanos: Option<u64>,
+    acp_list_ready_nanos: Option<u64>,
 }
 
 struct PreparedApp {
@@ -329,7 +459,7 @@ struct StartedProbe {
 }
 
 impl Probe {
-    fn observe_lsp_startup(&mut self) {
+    fn observe_background_startup(&mut self) {
         let elapsed = elapsed_nanos(self.lsp_clock);
         if self.lsp_start_nanos.is_none() && (self.app.lsp_job.as_ref().is_some_and(|job| job.starting) || !self.app.lsps.is_empty()) {
             self.lsp_start_nanos = Some(elapsed);
@@ -337,20 +467,33 @@ impl Probe {
         if self.lsp_ready_nanos.is_none() && !self.app.lsps.is_empty() {
             self.lsp_ready_nanos = Some(elapsed);
         }
+        if self.acp_start_nanos.is_none() && self.app.agent_hub.client.is_some() {
+            self.acp_start_nanos = Some(elapsed);
+        }
+        if self.acp_ready_nanos.is_none() && self.app.agent_hub.initialized.is_some() {
+            self.acp_ready_nanos = Some(elapsed);
+        }
+        if self.acp_list_ready_nanos.is_none() && self.app.agent_hub.session_list_ready {
+            self.acp_list_ready_nanos = Some(elapsed);
+        }
     }
 
-    fn await_lsp_startup(&mut self) -> Result<(u64, u64)> {
+    fn await_background_startup(&mut self) -> Result<(u64, u64, u64, u64, u64)> {
         let timeout = self.lsp_clock + Duration::from_secs(5);
-        while self.lsp_ready_nanos.is_none() && Instant::now() < timeout {
+        while (self.lsp_ready_nanos.is_none() || self.acp_list_ready_nanos.is_none()) && Instant::now() < timeout {
             let _ = poll_app_work(&mut self.app)?;
-            self.observe_lsp_startup();
-            if self.lsp_ready_nanos.is_none() {
+            self.observe_background_startup();
+            if self.lsp_ready_nanos.is_none() || self.acp_list_ready_nanos.is_none() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        let started = self.lsp_start_nanos.context("production language server did not start")?;
-        let ready = self.lsp_ready_nanos.context("production language server did not initialize")?;
-        Ok((started, ready))
+        Ok((
+            self.lsp_start_nanos.context("production language server did not start")?,
+            self.lsp_ready_nanos.context("production language server did not initialize")?,
+            self.acp_start_nanos.context("production ACP client did not start")?,
+            self.acp_ready_nanos.context("production ACP client did not initialize")?,
+            self.acp_list_ready_nanos.context("production ACP client did not list sessions")?,
+        ))
     }
 
     fn present_setup(&mut self) -> Result<()> {
@@ -389,7 +532,8 @@ impl Probe {
         // publication immediately and does not wait for terminal completion
         // or an idle input period.
         let _ = self.app.poll_lsp();
-        self.observe_lsp_startup();
+        let _ = self.app.poll_agent_terminal();
+        self.observe_background_startup();
         let presented = self.presented.recv_timeout(Duration::from_secs(5)).context("production latency presenter timed out")?;
         anyhow::ensure!(presented == epoch, "presenter completed an unexpected epoch");
         let input_to_terminal_write_nanos = elapsed_nanos(started);
@@ -424,16 +568,16 @@ pub fn run_production_latency_probe(iterations: u64) -> Result<ProductionLatency
     };
     let open_started = Instant::now();
     let lsp_clock = open_started;
-    let app = App::open_with_benchmark_lsp(source_path, server).context("open production latency fixture")?;
+    let app = App::open_with_benchmark_lsp(source_path, server, &benchmark_lsp).context("open production latency fixture")?;
     let open_nanos = elapsed_nanos(open_started);
     let prepared = prepare_app(app, source_path, source)?;
     let StartedProbe { mut probe, first_desired_frame_nanos, open_to_first_terminal_write_nanos } = start_probe(prepared.app, open_started, lsp_clock)?;
     let samples_per_case = run_probe_workload(&mut probe, iterations)?;
-    let (lsp_start_nanos, lsp_ready_nanos) = probe.await_lsp_startup()?;
+    let (lsp_start_nanos, lsp_ready_nanos, acp_start_nanos, acp_ready_nanos, acp_list_ready_nanos) = probe.await_background_startup()?;
     let samples = std::mem::take(&mut probe.samples);
     let stats = probe.presenter.finish()?;
     Ok(ProductionLatencyReport {
-        schema: 4,
+        schema: 5,
         workload: "full_tui_app_large_rust_14000_lines_active_syntax_semantic_search_git_diagnostics".into(),
         width: WIDTH,
         height: HEIGHT,
@@ -448,6 +592,9 @@ pub fn run_production_latency_probe(iterations: u64) -> Result<ProductionLatency
         open_to_first_terminal_write_nanos,
         lsp_start_nanos,
         lsp_ready_nanos,
+        acp_start_nanos,
+        acp_ready_nanos,
+        acp_list_ready_nanos,
         terminal_write_boundary: "termina_serialization_and_os_unix_socket_acceptance_excludes_emulator_parse_and_display".into(),
         setup_presentations: samples_per_case,
         published_frames: stats.published_frames,
@@ -522,7 +669,19 @@ fn start_probe(mut app: App, open_started: Instant, lsp_clock: Instant) -> Resul
     anyhow::ensure!(presented_epoch == first_epoch, "presenter completed an unexpected first epoch");
     let open_to_first_terminal_write_nanos = elapsed_nanos(open_started);
     Ok(StartedProbe {
-        probe: Probe { app, layout, presenter, presented, samples: Vec::new(), lsp_clock, lsp_start_nanos: None, lsp_ready_nanos: None },
+        probe: Probe {
+            app,
+            layout,
+            presenter,
+            presented,
+            samples: Vec::new(),
+            lsp_clock,
+            lsp_start_nanos: None,
+            lsp_ready_nanos: None,
+            acp_start_nanos: None,
+            acp_ready_nanos: None,
+            acp_list_ready_nanos: None,
+        },
         first_desired_frame_nanos,
         open_to_first_terminal_write_nanos,
     })

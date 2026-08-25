@@ -136,6 +136,7 @@ pub(super) fn normalized_fence_language(language: &str) -> &str {
         "sh" | "shell" | "zsh" => "bash",
         "hs" => "haskell",
         "tf" | "terraform" => "hcl",
+        "protobuf" => "proto",
         _ => language.trim(),
     }
 }

@@ -23,7 +23,7 @@ use wren_presenter::{PresentationObserver, Presenter, PresenterStats};
 use wren_provider::{CompletionCandidate, CompletionSession};
 use wren_term::{KernelTerminalWriter, TerminaBackend, TerminalBackend, TerminalError};
 use wren_text::{DefaultText, TextStore};
-use wren_tui::ProductionLatencyReport;
+use wren_tui::{AgentPerformanceReport, ProductionLatencyReport};
 use wren_types::{BufferId, CommandTask, CommandTaskId, DocumentId, Effects};
 use wren_view::{ClientViewModel, TerminalUpdate, ViewportLayout};
 
@@ -33,6 +33,9 @@ const LARGE_FILE_OPEN_MAX_GATE_NANOS: u64 = 500_000_000;
 const LARGE_FILE_FIRST_FRAME_MAX_GATE_NANOS: u64 = 5_000_000;
 const LARGE_FILE_OPEN_TO_TERMINAL_MAX_GATE_NANOS: u64 = 600_000_000;
 const LSP_START_MAX_GATE_NANOS: u64 = 1_000_000_000;
+const ACP_START_MAX_GATE_NANOS: u64 = 1_000_000_000;
+const AGENT_SWITCH_P99_GATE_NANOS: u64 = 500_000;
+const AGENT_SWITCH_MAX_GATE_NANOS: u64 = 1_000_000;
 const TASK_YIELD_P99_GATE_NANOS: u64 = ten_percent_cut(69_176);
 const TASK_YIELD_MAX_GATE_NANOS: u64 = ten_percent_cut(71_077);
 const TERMINAL_WRITE_P99_GATE_NANOS: u64 = ten_percent_cut(115_141);
@@ -93,9 +96,51 @@ fn run_internal_lsp_host() -> Result<()> {
     Ok(())
 }
 
+fn run_internal_acp_host() -> Result<()> {
+    let reader = BufReader::new(io::stdin().lock());
+    let mut writer = BufWriter::new(io::stdout().lock());
+    for line in reader.lines() {
+        let message: Value = serde_json::from_str(&line?)?;
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let result = match message.get("method").and_then(Value::as_str) {
+            Some("initialize") => json!({
+                "protocolVersion": 1,
+                "agentInfo": { "name": "wren-benchmark-agent", "title": "Wren Benchmark Agent", "version": "1" },
+                "authMethods": [],
+                "agentCapabilities": { "sessionCapabilities": { "list": {} } }
+            }),
+            Some("session/list") => json!({ "sessions": [] }),
+            _ => Value::Null,
+        };
+        serde_json::to_writer(&mut writer, &json!({ "jsonrpc": "2.0", "id": id, "result": result }))?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+fn run_agent_probe_child(arguments: &[String]) -> Result<()> {
+    let iterations =
+        arguments.first().context("agent probe child requires an iteration count")?.parse::<u64>().context("invalid agent probe iteration count")?;
+    let executable = env::current_exe().context("locate benchmark ACP host")?;
+    let report = wren_tui::run_agent_performance_probe(iterations, &executable, vec!["--internal-acp-host".into()])?;
+    serde_json::to_writer(io::stdout().lock(), &report)?;
+    Ok(())
+}
+
+fn agent_probe(iterations: u64) -> Result<AgentPerformanceReport> {
+    let report: AgentPerformanceReport = isolated_child_report("--agent-probe-child", iterations, "native agent latency probe")?;
+    anyhow::ensure!(report.schema == 1, "unsupported agent probe schema");
+    anyhow::ensure!(report.requested_iterations == iterations.max(1), "agent probe iteration count changed");
+    anyhow::ensure!(!report.samples.is_empty(), "agent probe returned no samples");
+    Ok(report)
+}
+
 fn production_probe(iterations: u64) -> Result<ProductionLatencyReport> {
     let report: ProductionLatencyReport = isolated_child_report("--production-probe-child", iterations, "full-production latency probe")?;
-    anyhow::ensure!(report.schema == 4, "unsupported production probe schema");
+    anyhow::ensure!(report.schema == 5, "unsupported production probe schema");
     anyhow::ensure!(!report.samples.is_empty(), "production probe returned no samples");
     Ok(report)
 }
@@ -397,6 +442,26 @@ struct ProductionMetrics {
     cases: BTreeMap<Box<str>, SampleSeries>,
 }
 
+struct AgentMetrics {
+    report: AgentPerformanceReport,
+    input: SampleSeries,
+    frame: SampleSeries,
+    total: SampleSeries,
+}
+
+fn agent_metrics(iterations: u64) -> Result<AgentMetrics> {
+    let report = agent_probe(iterations)?;
+    let mut input = SampleSeries::new()?;
+    let mut frame = SampleSeries::new()?;
+    let mut total = SampleSeries::new()?;
+    for sample in &report.samples {
+        input.record(sample.input_nanos)?;
+        frame.record(sample.desired_frame_nanos)?;
+        total.record(sample.input_to_desired_frame_nanos)?;
+    }
+    Ok(AgentMetrics { report, input, frame, total })
+}
+
 fn production_metrics(iterations: u64) -> Result<ProductionMetrics> {
     let report = production_probe(iterations)?;
     let mut input = SampleSeries::new()?;
@@ -483,6 +548,8 @@ struct GateResults {
     large_file_open_to_terminal: bool,
     lsp_start: bool,
     lsp_ready: bool,
+    acp_start: bool,
+    agent_switch: LatencyGate,
     production_desired: LatencyGate,
     production_cases: LatencyGate,
     production_terminal_write: bool,
@@ -517,7 +584,14 @@ fn case_gates<K: Ord>(cases: &BTreeMap<K, SampleSeries>, p99_limit: impl Fn(&K) 
 }
 
 impl GateResults {
-    fn evaluate(production: &ProductionMetrics, realtime: &RealtimeMetrics, task_yields: &SampleSeries, iterations: u64, hardware_key_to_photon: bool) -> Self {
+    fn evaluate(
+        production: &ProductionMetrics,
+        agent: &AgentMetrics,
+        realtime: &RealtimeMetrics,
+        task_yields: &SampleSeries,
+        iterations: u64,
+        hardware_key_to_photon: bool,
+    ) -> Self {
         let production_terminal_write = production.terminal.value_at_quantile(0.99) < TERMINAL_WRITE_P99_GATE_NANOS
             && production.report.dropped_frames == 0
             && production.report.presented_frames == production.report.published_frames;
@@ -527,6 +601,12 @@ impl GateResults {
             large_file_open_to_terminal: production.report.open_to_first_terminal_write_nanos < LARGE_FILE_OPEN_TO_TERMINAL_MAX_GATE_NANOS,
             lsp_start: production.report.lsp_start_nanos < LSP_START_MAX_GATE_NANOS,
             lsp_ready: production.report.lsp_ready_nanos < LSP_START_MAX_GATE_NANOS,
+            acp_start: production.report.acp_start_nanos < ACP_START_MAX_GATE_NANOS
+                && production.report.acp_ready_nanos < ACP_START_MAX_GATE_NANOS
+                && production.report.acp_list_ready_nanos < ACP_START_MAX_GATE_NANOS
+                && agent.report.acp_initialize_nanos < ACP_START_MAX_GATE_NANOS
+                && agent.report.acp_list_ready_nanos < ACP_START_MAX_GATE_NANOS,
+            agent_switch: LatencyGate::measure(&agent.total, AGENT_SWITCH_P99_GATE_NANOS, AGENT_SWITCH_MAX_GATE_NANOS),
             production_desired: LatencyGate::measure(&production.desired, REALTIME_AGGREGATE_P99_GATE_NANOS, REALTIME_MAX_GATE_NANOS.saturating_add(1)),
             production_cases: case_gates(&production.cases, |case| production_case_p99_gate(case)),
             production_terminal_write,
@@ -554,6 +634,8 @@ impl GateResults {
             && self.large_file_open_to_terminal
             && self.lsp_start
             && self.lsp_ready
+            && self.acp_start
+            && self.agent_switch.passed()
             && self.full_production_desired_frame()
             && self.realtime()
             && self.task_yield.passed()
@@ -569,6 +651,9 @@ impl GateResults {
             (self.large_file_open_to_terminal, "14,000-line Rust open-to-terminal-write exceeded its 600 millisecond maximum gate"),
             (self.lsp_start, "automatic language-server process start exceeded its 1 second maximum gate"),
             (self.lsp_ready, "automatic language-server initialization exceeded its 1 second maximum gate"),
+            (self.acp_start, "automatic ACP process initialization or session listing exceeded its 1 second maximum gate"),
+            (self.agent_switch.p99, "native agent switch-to-desired-frame p99 exceeded 500 microseconds"),
+            (self.agent_switch.maximum, "native agent switch-to-desired-frame exceeded 1 millisecond"),
             (self.full_production_desired_frame(), "full TUI App desired-frame latency exceeded its p99 or 100 microsecond maximum gate"),
             (self.aggregate_realtime.p99 && self.realtime_cases.p99, "RealtimeCommand p99 exceeded its additionally tightened gate"),
             (self.aggregate_realtime.maximum && self.realtime_cases.maximum, "desired-frame worst observed latency exceeded 100 microseconds"),
@@ -632,6 +717,7 @@ struct ReportInputs<'a> {
     arguments: &'a Arguments,
     pinned: bool,
     production: &'a ProductionMetrics,
+    agent: &'a AgentMetrics,
     realtime: &'a RealtimeMetrics,
     task_yields: &'a SampleSeries,
     task_cancellations: &'a SampleSeries,
@@ -677,6 +763,15 @@ fn production_workload_report(production: &ProductionMetrics, gates: &GateResult
             "process_started_passed": gates.lsp_start,
             "ready_passed": gates.lsp_ready,
             "passed": gates.lsp_start && gates.lsp_ready,
+        },
+        "agent_protocol_startup": {
+            "coverage": "automatic_buffer_open_process_spawn_acp_v1_initialize_and_session_list",
+            "hard_gate": true,
+            "maximum_gate_nanos": ACP_START_MAX_GATE_NANOS,
+            "process_started_nanos": production.report.acp_start_nanos,
+            "ready_nanos": production.report.acp_ready_nanos,
+            "session_list_ready_nanos": production.report.acp_list_ready_nanos,
+            "passed": gates.acp_start,
         },
     })
 }
@@ -729,7 +824,7 @@ fn production_frame_report(production: &ProductionMetrics, gates: &GateResults) 
 }
 
 fn report(inputs: ReportInputs<'_>) -> Value {
-    let ReportInputs { arguments, pinned, production, realtime, task_yields, task_cancellations, hardware_key_to_photon, gates } = inputs;
+    let ReportInputs { arguments, pinned, production, agent, realtime, task_yields, task_cancellations, hardware_key_to_photon, gates } = inputs;
     json!({
         "schema": 5,
         "unit": "nanoseconds",
@@ -748,6 +843,33 @@ fn report(inputs: ReportInputs<'_>) -> Value {
         },
         "component_physical_input_to_workspace_grid_ready": component_grid_report(realtime, gates),
         "physical_input_to_desired_frame_ready": production_frame_report(production, gates),
+        "native_agent_interface": {
+            "workload": agent.report.workload,
+            "hard_gate": true,
+            "live_agents": agent.report.live_agents,
+            "transcript_lines_per_agent": agent.report.transcript_lines_per_agent,
+            "replay_steps_per_agent": agent.report.replay_steps_per_agent,
+            "acp_startup": {
+                "coverage": "bounded_worker_process_spawn_acp_v1_initialize_and_session_list",
+                "maximum_gate_nanos": ACP_START_MAX_GATE_NANOS,
+                "handle_returned_nanos": agent.report.acp_handle_start_nanos,
+                "initialized_nanos": agent.report.acp_initialize_nanos,
+                "session_list_ready_nanos": agent.report.acp_list_ready_nanos,
+                "passed": gates.acp_start,
+            },
+            "switch_to_desired_frame": {
+                "iterations": agent.report.requested_iterations,
+                "p99_gate_nanos": AGENT_SWITCH_P99_GATE_NANOS,
+                "maximum_gate_nanos": AGENT_SWITCH_MAX_GATE_NANOS,
+                "p99_passed": gates.agent_switch.p99,
+                "maximum_passed": gates.agent_switch.maximum,
+                "passed": gates.agent_switch.passed(),
+                "distribution": distribution(&agent.total),
+                "input_dispatch": distribution(&agent.input),
+                "desired_frame": distribution(&agent.frame),
+            },
+            "passed": gates.acp_start && gates.agent_switch.passed(),
+        },
         "task_command_yield_to_ui": {
             "hard_gate": true,
             "passed": gates.task_yield.passed(),
@@ -810,8 +932,14 @@ fn main() -> Result<()> {
     if process_arguments.first().map(String::as_str) == Some("--internal-lsp-host") {
         return run_internal_lsp_host();
     }
+    if process_arguments.first().map(String::as_str) == Some("--internal-acp-host") {
+        return run_internal_acp_host();
+    }
     if process_arguments.first().map(String::as_str) == Some("--production-probe-child") {
         return run_production_probe_child(&process_arguments[1..]);
+    }
+    if process_arguments.first().map(String::as_str) == Some("--agent-probe-child") {
+        return run_agent_probe_child(&process_arguments[1..]);
     }
     // Component probes model the same latency-sensitive UI ownership thread
     // as the production App child and therefore use the identical scheduling
@@ -821,16 +949,18 @@ fn main() -> Result<()> {
     let pinned = pin_requested_cpu(arguments.cpu);
     validate_gate_environment(&arguments, pinned)?;
     let production = production_metrics(arguments.iterations)?;
+    let agent = agent_metrics(arguments.iterations)?;
     let realtime = realtime_metrics(arguments.iterations)?;
 
     let task_samples = arguments.iterations.clamp(1, 100);
     let (task_yields, task_cancellations) = task_metrics(task_samples)?;
     let (hardware_key_to_photon, hardware_key_to_photon_pass) = key_to_photon_report();
-    let gates = GateResults::evaluate(&production, &realtime, &task_yields, arguments.iterations, hardware_key_to_photon_pass);
+    let gates = GateResults::evaluate(&production, &agent, &realtime, &task_yields, arguments.iterations, hardware_key_to_photon_pass);
     let report = report(ReportInputs {
         arguments: &arguments,
         pinned,
         production: &production,
+        agent: &agent,
         realtime: &realtime,
         task_yields: &task_yields,
         task_cancellations: &task_cancellations,

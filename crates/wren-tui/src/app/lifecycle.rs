@@ -9,16 +9,19 @@ impl App {
         let wal = None;
         let mut app = Self::from_opened(document, opened, line, wal)?;
         app.schedule_workspace_lsp_start();
+        #[cfg(not(test))]
+        app.start_agent_protocol();
         Ok(app)
     }
 
     #[cfg(feature = "benchmarking")]
-    pub(super) fn open_with_benchmark_lsp(path: &Path, server: LanguageServerInvocation) -> Result<Self> {
+    pub(super) fn open_with_benchmark_lsp(path: &Path, server: LanguageServerInvocation, acp_program: &Path) -> Result<Self> {
         let (document, opened) = open_document(Some(path))?;
         let wal = document.presentation_path().map(LocalWal::for_document).transpose().context("locate recovery WAL")?;
         let mut app = Self::from_opened(document, opened, None, wal)?;
         app.benchmark_lsp_server = Some(server);
         app.schedule_workspace_lsp_start();
+        app.start_agent_protocol_in(acp_program, vec!["--internal-acp-host".into()]);
         Ok(app)
     }
 
@@ -126,7 +129,9 @@ impl App {
             root_workspace: root_workspace.clone(),
             workspace_folders: vec![root_workspace],
             debug_ui_visible: false,
+            agent_hub: AgentHub::default(),
             agent_terminal: None,
+            agent_terminal_mode: false,
             agent_sidebar_visible: false,
             last_staged_patch: None,
             theme,

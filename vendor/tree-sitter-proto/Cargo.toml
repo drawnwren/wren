@@ -1,0 +1,20 @@
+[package]
+name = "tree-sitter-proto"
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+description = "Vendored Tree-sitter parser for proto2 and proto3 files"
+repository = "https://github.com/coder3101/tree-sitter-proto"
+build = "build.rs"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1.2"
+
+[dev-dependencies]
+tree-sitter = "0.26"

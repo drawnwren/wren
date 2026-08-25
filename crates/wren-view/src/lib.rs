@@ -586,6 +586,54 @@ pub struct TerminalSidebar<'a> {
     pub focused: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSidebarStatus {
+    Starting,
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Exited,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AgentSidebarTab<'a> {
+    pub name: &'a str,
+    pub status: AgentSidebarStatus,
+    pub active: bool,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSidebarLineKind {
+    User,
+    Agent,
+    Thought,
+    Tool,
+    System,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AgentSidebarLine<'a> {
+    pub kind: AgentSidebarLineKind,
+    pub text: &'a str,
+}
+
+/// Editor-owned ACP conversation surface. Unlike `TerminalSidebar`, this is
+/// semantic state: tabs remain independently addressable while their agents
+/// work, and source following can be represented without terminal scraping.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentSidebar<'a> {
+    pub tabs: &'a [AgentSidebarTab<'a>],
+    pub title: &'a str,
+    pub lines: &'a [AgentSidebarLine<'a>],
+    pub composer: &'a str,
+    pub scroll_rows: usize,
+    pub follow: bool,
+    pub replay_position: Option<(usize, usize)>,
+    pub focused: bool,
+}
+
 impl TextPopup {
     pub fn new(title: impl Into<Box<str>>, text: impl Into<Box<str>>) -> Self {
         Self { title: title.into(), text: text.into(), scroll: 0, cursor: None, decorations: Vec::new() }
@@ -2195,6 +2243,80 @@ impl ViewportLayout {
         self.finish_overlay(grid, rows, cursor)
     }
 
+    /// Composites the native multi-agent ACP surface into the right dock.
+    pub fn apply_agent_sidebar(&mut self, grid: DesiredGrid, sidebar: AgentSidebar<'_>) -> DesiredGrid {
+        let Some(column) = self.terminal_sidebar_column() else {
+            return grid;
+        };
+        let inner_width = self.width.saturating_sub(column.saturating_add(1));
+        if inner_width == 0 || self.height < 4 {
+            return grid;
+        }
+        let mut rows = overlay_rows(&grid);
+        for row in &mut rows {
+            materialize_row_tail(row, column);
+        }
+        let base = CellStyle::rgb(self.theme.color(CatppuccinColor::Text), self.theme.color(CatppuccinColor::Base));
+        let border = CellStyle::rgb(self.theme.color(CatppuccinColor::Blue), self.theme.color(CatppuccinColor::Base));
+        let muted = CellStyle::rgb(self.theme.color(CatppuccinColor::Subtext0), self.theme.color(CatppuccinColor::Base));
+        let selected = CellStyle::rgb(self.theme.color(CatppuccinColor::Text), self.theme.color(CatppuccinColor::Surface1)).with_bold();
+        for row in &mut rows {
+            paint_text(row, column, 1, "│", border);
+            replace_cells(row, column.saturating_add(1), inner_width, std::iter::empty(), base);
+        }
+
+        let tab_text = agent_sidebar_tab_text(sidebar.tabs);
+        paint_text(&mut rows[0], column + 1, inner_width, &tab_text, selected);
+        let title = if sidebar.title.is_empty() { "OMP agent" } else { sidebar.title };
+        let hint = sidebar.replay_position.map_or_else(
+            || {
+                let follow = if sidebar.follow { "follow:on" } else { "follow:paused" };
+                format!("{title} · {follow} · ^B replay · ^O source")
+            },
+            |(position, total)| format!("{title} · replay {position}/{total} · ^B back · ^E next/live"),
+        );
+        paint_text(&mut rows[1], column + 1, inner_width, &hint, muted);
+
+        let body_start = 2;
+        let composer_rows = agent_sidebar_composer_rows(sidebar.composer, inner_width, self.tab_width, 4.min(self.height.saturating_sub(body_start)).max(1));
+        let composer_start = self.height.saturating_sub(composer_rows.len());
+        let body_capacity = composer_start.saturating_sub(body_start);
+        // Conversation history is bounded but may still contain thousands of
+        // rows. The dock shows only a small tail, so build backwards and stop
+        // after the visible window plus requested scrollback instead of
+        // re-wrapping the entire transcript on every agent switch.
+        let (rendered, start) = if sidebar.replay_position.is_some() {
+            (agent_sidebar_replay_rows(sidebar.lines, inner_width, self.tab_width, sidebar.scroll_rows, body_capacity), 0)
+        } else {
+            let needed_rows = body_capacity.saturating_add(sidebar.scroll_rows).saturating_add(1);
+            let rendered = agent_sidebar_history_rows(sidebar.lines, inner_width, self.tab_width, needed_rows);
+            let maximum_scroll = rendered.len().saturating_sub(body_capacity);
+            let scroll = sidebar.scroll_rows.min(maximum_scroll);
+            let start = rendered.len().saturating_sub(body_capacity).saturating_sub(scroll);
+            (rendered, start)
+        };
+        for (offset, (text, kind)) in rendered.iter().skip(start).take(body_capacity).enumerate() {
+            let style = match kind {
+                AgentSidebarLineKind::User => CellStyle::rgb(self.theme.color(CatppuccinColor::Green), self.theme.color(CatppuccinColor::Base)),
+                AgentSidebarLineKind::Agent => base,
+                AgentSidebarLineKind::Thought | AgentSidebarLineKind::System => muted,
+                AgentSidebarLineKind::Tool => CellStyle::rgb(self.theme.color(CatppuccinColor::Mauve), self.theme.color(CatppuccinColor::Base)),
+            };
+            paint_text(&mut rows[body_start + offset], column + 1, inner_width, text, style);
+        }
+        for (offset, composer) in composer_rows.iter().enumerate() {
+            paint_text(&mut rows[composer_start + offset], column + 1, inner_width, composer, if sidebar.focused { selected } else { muted });
+        }
+        let cursor = if sidebar.focused {
+            let cursor_row = composer_start.saturating_add(composer_rows.len().saturating_sub(1));
+            let cursor_column = composer_rows.last().map_or(0, |line| display_width(line, self.tab_width)).min(inner_width.saturating_sub(1));
+            (column.saturating_add(1).saturating_add(cursor_column).min(self.width.saturating_sub(1)), cursor_row)
+        } else {
+            grid.cursor
+        };
+        self.finish_overlay(grid, rows, cursor)
+    }
+
     /// Starting column of the docked terminal surface for this terminal size.
     pub fn terminal_sidebar_column(&self) -> Option<usize> {
         Self::terminal_sidebar_column_for_size(self.width, self.height)
@@ -2355,6 +2477,127 @@ impl ViewportLayout {
 
 fn overlay_rows(grid: &DesiredGrid) -> Vec<CellRow> {
     grid.rows.iter().map(|row| row.as_ref().clone()).collect()
+}
+
+fn agent_sidebar_tab_text(tabs: &[AgentSidebarTab<'_>]) -> String {
+    let mut text = String::new();
+    for tab in tabs {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        if tab.active {
+            text.push('[');
+        }
+        text.push(match tab.status {
+            AgentSidebarStatus::Starting => '◌',
+            AgentSidebarStatus::Idle => '○',
+            AgentSidebarStatus::Working => '●',
+            AgentSidebarStatus::Blocked => '!',
+            AgentSidebarStatus::Done => '✓',
+            AgentSidebarStatus::Exited => '×',
+        });
+        text.push(' ');
+        text.push_str(tab.name);
+        if tab.unread {
+            text.push('*');
+        }
+        if tab.active {
+            text.push(']');
+        }
+    }
+    if text.is_empty() {
+        text.push_str("◌ connecting to OMP ACP…");
+    }
+    text
+}
+
+fn agent_sidebar_history_rows(lines: &[AgentSidebarLine<'_>], width: usize, tab_width: usize, needed_rows: usize) -> Vec<(String, AgentSidebarLineKind)> {
+    let mut reversed = Vec::with_capacity(needed_rows.min(256));
+    'history: for line in lines.iter().rev() {
+        let prefix = match line.kind {
+            AgentSidebarLineKind::User => "you › ",
+            AgentSidebarLineKind::Agent => "omp › ",
+            AgentSidebarLineKind::Thought => "    ",
+            AgentSidebarLineKind::Tool => "tool› ",
+            AgentSidebarLineKind::System => " ·  ",
+        };
+        let mut line_rows = Vec::new();
+        for (index, source) in line.text.split('\n').enumerate() {
+            let text = if index == 0 { format!("{prefix}{source}") } else { format!("    {source}") };
+            let wrapped = wrap_popup_text(&text, width.max(1), tab_width);
+            if wrapped.is_empty() {
+                line_rows.push((String::new(), line.kind));
+            } else {
+                line_rows.extend(wrapped.into_iter().map(|row| (row.text, line.kind)));
+            }
+        }
+        for row in line_rows.into_iter().rev() {
+            reversed.push(row);
+            if reversed.len() >= needed_rows {
+                break 'history;
+            }
+        }
+    }
+    reversed.reverse();
+    reversed
+}
+
+fn agent_sidebar_replay_rows(
+    lines: &[AgentSidebarLine<'_>],
+    width: usize,
+    tab_width: usize,
+    skip_rows: usize,
+    visible_rows: usize,
+) -> Vec<(String, AgentSidebarLineKind)> {
+    if visible_rows == 0 {
+        return Vec::new();
+    }
+    let needed = skip_rows.saturating_add(visible_rows);
+    let mut rows = Vec::with_capacity(needed.min(256));
+    'replay: for line in lines {
+        let prefix = match line.kind {
+            AgentSidebarLineKind::User => "prompt› ",
+            AgentSidebarLineKind::Agent => "agent › ",
+            AgentSidebarLineKind::Thought => "why   › ",
+            AgentSidebarLineKind::Tool => "change› ",
+            AgentSidebarLineKind::System => " ·  ",
+        };
+        for (index, source) in line.text.split('\n').enumerate() {
+            let text = if index == 0 { format!("{prefix}{source}") } else { format!("        {source}") };
+            let wrapped = wrap_popup_text(&text, width.max(1), tab_width);
+            if wrapped.is_empty() {
+                rows.push((String::new(), line.kind));
+            } else {
+                for row in wrapped {
+                    rows.push((row.text, line.kind));
+                    if rows.len() >= needed {
+                        break 'replay;
+                    }
+                }
+            }
+            if rows.len() >= needed {
+                break 'replay;
+            }
+        }
+    }
+    rows.into_iter().skip(skip_rows).collect()
+}
+
+fn agent_sidebar_composer_rows(composer: &str, width: usize, tab_width: usize, maximum_rows: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in composer.split('\n') {
+        let text = format!("› {line}");
+        let wrapped = wrap_popup_text(&text, width.max(1), tab_width);
+        if wrapped.is_empty() {
+            rows.push("› ".to_owned());
+        } else {
+            rows.extend(wrapped.into_iter().map(|row| row.text));
+        }
+    }
+    if rows.len() > maximum_rows {
+        rows.drain(..rows.len() - maximum_rows);
+    }
+    rows
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4625,5 +4868,91 @@ mod tests {
         let only = Arc::new(vec![span(4..5, 3)]);
         let single = layout.compose_shared_decoration_layers(&[(buffer_id, vec![Arc::clone(&only)])]);
         assert!(Arc::ptr_eq(&only, &single[0].1));
+    }
+
+    #[test]
+    fn native_agent_sidebar_exposes_independent_state_follow_and_composer() {
+        let mut layout = ViewportLayout::new(80, 12);
+        let grid = DesiredGrid {
+            epoch: 1,
+            width: 80,
+            height: 12,
+            rows: (0..12).map(|_| Arc::new(CellRow::default())).collect(),
+            cursor: (0, 0),
+            raster_layers: RasterLayers::default(),
+        };
+        let tabs = [
+            AgentSidebarTab { name: "A1", status: AgentSidebarStatus::Working, active: true, unread: false },
+            AgentSidebarTab { name: "A2", status: AgentSidebarStatus::Done, active: false, unread: true },
+        ];
+        let lines = [
+            AgentSidebarLine { kind: AgentSidebarLineKind::User, text: "check the parser" },
+            AgentSidebarLine { kind: AgentSidebarLineKind::Tool, text: "Edit src/lib.rs" },
+            AgentSidebarLine { kind: AgentSidebarLineKind::Agent, text: "Tests pass." },
+        ];
+        let rendered = layout.apply_agent_sidebar(
+            grid,
+            AgentSidebar {
+                tabs: &tabs,
+                title: "Parser review",
+                lines: &lines,
+                composer: "review\nbenchmarks",
+                scroll_rows: 0,
+                follow: true,
+                replay_position: None,
+                focused: true,
+            },
+        );
+        let text = rendered.text();
+        assert!(text.contains("[● A1]"));
+        assert!(text.contains("✓ A2*"));
+        assert!(text.contains("Parser review"));
+        assert!(text.contains("follow:on"));
+        assert!(text.contains("you › check the parser"));
+        assert!(text.contains("tool› Edit src/lib.rs"));
+        assert!(text.contains("› review"));
+        assert!(text.contains("› benchmarks"));
+        assert_eq!(rendered.cursor.1, 11);
+    }
+
+    #[test]
+    fn native_agent_replay_starts_with_prompt_reason_and_change() {
+        let mut layout = ViewportLayout::new(96, 14);
+        let grid = DesiredGrid {
+            epoch: 1,
+            width: 96,
+            height: 14,
+            rows: (0..14).map(|_| Arc::new(CellRow::default())).collect(),
+            cursor: (0, 0),
+            raster_layers: RasterLayers::default(),
+        };
+        let tabs = [AgentSidebarTab { name: "A1", status: AgentSidebarStatus::Done, active: true, unread: true }];
+        let lines = [
+            AgentSidebarLine { kind: AgentSidebarLineKind::User, text: "fix cursor ownership" },
+            AgentSidebarLine { kind: AgentSidebarLineKind::System, text: "replay 2 of 2 · change · completed" },
+            AgentSidebarLine { kind: AgentSidebarLineKind::System, text: "why" },
+            AgentSidebarLine { kind: AgentSidebarLineKind::Thought, text: "the viewport follows the active cursor" },
+            AgentSidebarLine { kind: AgentSidebarLineKind::Tool, text: "Edit cursor projection" },
+            AgentSidebarLine { kind: AgentSidebarLineKind::Tool, text: "@@ -1,1 +1,1 @@\n-old\n+new" },
+        ];
+        let rendered = layout.apply_agent_sidebar(
+            grid,
+            AgentSidebar {
+                tabs: &tabs,
+                title: "Cursor task",
+                lines: &lines,
+                composer: "",
+                scroll_rows: 0,
+                follow: true,
+                replay_position: Some((2, 2)),
+                focused: true,
+            },
+        );
+        let text = rendered.text();
+        assert!(text.contains("replay 2/2"));
+        assert!(text.contains("prompt› fix cursor ownership"));
+        assert!(text.contains("why   › the viewport follows"));
+        assert!(text.contains("change› Edit cursor projection"));
+        assert!(text.contains("-old"));
     }
 }
