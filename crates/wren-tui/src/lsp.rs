@@ -19,6 +19,7 @@ pub(super) struct LanguageServerInvocation {
     pub(super) settings: serde_json::Value,
 }
 
+#[cfg(test)]
 pub(super) fn spawn_lsp_client(
     server: &LanguageServerInvocation,
     path: &Path,
@@ -27,13 +28,25 @@ pub(super) fn spawn_lsp_client(
     text: &str,
     environment: BTreeMap<Box<str>, Box<str>>,
 ) -> Result<(LspClient, String, LspCapabilities)> {
+    spawn_lsp_client_cancellable(server, path, root, revision, text, environment, Arc::new(AtomicBool::new(false)))
+}
+
+pub(super) fn spawn_lsp_client_cancellable(
+    server: &LanguageServerInvocation,
+    path: &Path,
+    root: &Path,
+    revision: DocumentRevision,
+    text: &str,
+    environment: BTreeMap<Box<str>, Box<str>>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(LspClient, String, LspCapabilities)> {
     let spec = WorkflowTaskSpec::persisted(
         server.program.clone(),
         server.arguments.iter().cloned().map(String::into_boxed_str).collect(),
         environment,
         16 * 1024 * 1024,
     );
-    let mut client = LspClient::spawn(&spec, true, 16 * 1024 * 1024)?;
+    let mut client = LspClient::spawn_cancellable(&spec, true, 16 * 1024 * 1024, cancelled)?;
     let initialize = client.initialize_with_options(&file_uri(root), client_capabilities(), server.initialization_options.clone())?;
     if !server.settings.is_null() {
         client.notify("workspace/didChangeConfiguration", serde_json::json!({"settings": server.settings}))?;

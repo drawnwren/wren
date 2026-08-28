@@ -19,6 +19,7 @@ wren-types <- wren-text <- wren-session
 wren-types <- wren-grammar <- wren-engine <- wren-view
 wren-view <- wren-term <- wren-tui
 wren-scheduling <- wren-presenter
+wren-scheduling <- wren-workflow
 wren-scheduling <- wren-tui
 ```
 
@@ -26,8 +27,8 @@ wren-scheduling <- wren-tui
 terminal, OS, async, or harness packages. Tokio is forbidden in types, text,
 position, grammar, engine, and view. OS-facing dependencies are restricted to
 term, scheduling, binaries, and harness packages. `wren-scheduling` centralizes
-the platform QoS policy used by the presenter and TUI without entering the
-deterministic core. The session authority consumes `wren-text` so canonical
+the platform QoS policy used by the presenter, workflow subprocess workers,
+and TUI without entering the deterministic core. The session authority consumes `wren-text` so canonical
 documents remain rope-backed while mutations are staged and journaled. Library
 builds deny `unwrap` and `expect` outside tests; binaries remain responsible for
 top-level error reporting.

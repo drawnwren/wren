@@ -178,7 +178,7 @@ impl AcpClient {
         let (event_tx, events) = mpsc::sync_channel(EVENT_CAPACITY);
         let program = program.into();
         let directory = directory.into();
-        thread::Builder::new().name("wren-acp".to_owned()).spawn(move || run_worker(&program, &arguments, &directory, command_rx, &event_tx))?;
+        wren_scheduling::spawn_background("wren-acp", move || run_worker(&program, &arguments, &directory, command_rx, &event_tx))?;
         Ok(Self { commands, events })
     }
 
@@ -246,7 +246,7 @@ fn run_worker(program: &Path, arguments: &[Box<str>], directory: &Path, commands
         Ok((mut child, stdin, output)) => {
             let (wire_tx, wire_rx) = mpsc::sync_channel(WIRE_CAPACITY);
             let reader_events = events.clone();
-            let _ = thread::Builder::new().name("wren-acp-output".to_owned()).spawn(move || read_wire(output, &wire_tx, &reader_events));
+            let _ = wren_scheduling::spawn_background("wren-acp-output", move || read_wire(output, &wire_tx, &reader_events));
             let result = protocol_loop(&mut child, BufWriter::new(stdin), commands, wire_rx, events);
             if let Err(error) = result {
                 let _ = events.send(AcpEvent::ProtocolError(error.to_string().into()));
@@ -273,7 +273,7 @@ fn spawn_process(program: &Path, arguments: &[Box<str>], directory: &Path) -> io
     let stdin = child.stdin.take().ok_or_else(|| io::Error::other("ACP stdin pipe missing"))?;
     let stdout = child.stdout.take().ok_or_else(|| io::Error::other("ACP stdout pipe missing"))?;
     if let Some(stderr) = child.stderr.take() {
-        let _ = thread::Builder::new().name("wren-acp-stderr".to_owned()).spawn(move || {
+        let _ = wren_scheduling::spawn_background("wren-acp-stderr", move || {
             let mut reader = BufReader::new(stderr);
             let mut buffer = [0_u8; 8192];
             while reader.read(&mut buffer).is_ok_and(|read| read != 0) {}

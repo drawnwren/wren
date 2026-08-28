@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 #[cfg(any(test, feature = "benchmarking"))]
@@ -234,7 +235,10 @@ impl ClientViewStateStore {
     }
 
     fn save<T: Serialize>(&self, path: &Path, value: &T) -> Result<(), ClientStateError> {
-        fs::create_dir_all(&self.directory).map_err(|source| io_error(&self.directory, source))?;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(&self.directory).map_err(|source| io_error(&self.directory, source))?;
+        fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o700)).map_err(|source| io_error(&self.directory, source))?;
         let value_bytes = serde_json::to_vec(value)?;
         let stored = Stored { checksum: *blake3::hash(&value_bytes).as_bytes(), value };
         let bytes = serde_json::to_vec(&stored)?;
@@ -350,6 +354,19 @@ mod tests {
             store.restore_correct_viewport(&changed_theme, &resume(9), SessionEpoch::new(1), &heads).expect("stale key"),
             ViewportRestore::Stale(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_client_state_directory_and_file_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempdir().expect("directory");
+        let state_directory = directory.path().join("client");
+        let store = ClientViewStateStore::new(&state_directory);
+        store.save_durable(&DurableClientState::new(ClientId::new(1))).expect("save durable state");
+        assert_eq!(fs::metadata(&state_directory).expect("directory metadata").permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(state_directory.join("durable-1.json")).expect("state metadata").permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

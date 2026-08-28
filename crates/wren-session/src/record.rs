@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
 const CHECKSUM_LEN: usize = 32;
 const LENGTH_LEN: usize = size_of::<u64>();
@@ -76,17 +76,39 @@ impl RecordStore {
         }
         let mut writer = self.writer.lock();
         if writer.is_none() {
-            if let Some(parent) = self.path.parent() {
-                fs::create_dir_all(parent).map_err(|error| self.error(error))?;
-            }
+            self.create_private_parent()?;
             let mut options = OpenOptions::new();
-            options.create(true).append(true).custom_flags(nix::fcntl::OFlag::O_DSYNC.bits());
-            *writer = Some(options.open(&self.path).map_err(|error| self.error(error))?);
+            options.create(true).append(true).mode(0o600).custom_flags(nix::fcntl::OFlag::O_DSYNC.bits());
+            let file = options.open(&self.path).map_err(|error| self.error(error))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|error| self.error(error))?;
+            *writer = Some(file);
         }
         let mut buffers = self.buffers.lock();
         let RecordBuffers { records, payload } = &mut *buffers;
         let records = self.encode_many(records, payload, values)?;
         writer.as_mut().ok_or_else(|| self.error(io::Error::other("record writer unavailable")))?.write_all(records).map_err(|error| self.error(error))
+    }
+
+    pub(crate) fn replace<T: Serialize>(&self, value: &T) -> Result<(), DurableRecordError> {
+        let mut writer = self.writer.lock();
+        writer.take();
+        self.create_private_parent()?;
+        let parent = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| self.error(error))?;
+        self.write_many(temporary.as_file_mut(), std::slice::from_ref(value))?;
+        temporary.as_file().sync_all().map_err(|error| self.error(error))?;
+        temporary.persist(&self.path).map_err(|error| self.error(error.error))?;
+        File::open(parent).and_then(|directory| directory.sync_all()).map_err(|error| self.error(error))
+    }
+
+    fn create_private_parent(&self) -> Result<(), DurableRecordError> {
+        let Some(parent) = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()) else {
+            return Ok(());
+        };
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(parent).map_err(|error| self.error(error))?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|error| self.error(error))
     }
 
     /// Serializes independently recoverable records into one write. The caller
@@ -124,6 +146,57 @@ impl RecordStore {
         self.decode(&bytes)
     }
 
+    pub(crate) fn recover_latest<T: DeserializeOwned>(&self) -> Result<Option<T>, DurableRecordError> {
+        let _writer = self.writer.lock();
+        let mut file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(self.error(error)),
+        };
+        let file_len = file.metadata().map_err(|error| self.error(error))?.len();
+        let header_len = u64::try_from(self.magic.len() + LENGTH_LEN + CHECKSUM_LEN).map_err(|_| self.malformed("record header length exceeds u64"))?;
+        let mut header = [0_u8; 8 + LENGTH_LEN + CHECKSUM_LEN];
+        let mut cursor = 0_u64;
+        let mut latest = None;
+        while file_len.saturating_sub(cursor) >= header_len {
+            file.seek(SeekFrom::Start(cursor)).map_err(|error| self.error(error))?;
+            file.read_exact(&mut header).map_err(|error| self.error(error))?;
+            if header.get(..self.magic.len()) != Some(self.magic) {
+                return Err(self.malformed_at(usize::try_from(cursor).unwrap_or(usize::MAX), "bad record magic"));
+            }
+            let length_start = self.magic.len();
+            let length_end = length_start + LENGTH_LEN;
+            let length_bytes: [u8; LENGTH_LEN] = header[length_start..length_end]
+                .try_into()
+                .map_err(|_| self.malformed_at(usize::try_from(cursor).unwrap_or(usize::MAX), "invalid length field"))?;
+            let length = u64::from_le_bytes(length_bytes);
+            let payload_start = cursor.checked_add(header_len).ok_or_else(|| self.malformed("record offset overflow"))?;
+            let payload_end = payload_start.checked_add(length).ok_or_else(|| self.malformed("record length overflow"))?;
+            if payload_end > file_len {
+                break;
+            }
+            let mut hasher = blake3::Hasher::new();
+            let copied = io::copy(&mut Read::by_ref(&mut file).take(length), &mut hasher).map_err(|error| self.error(error))?;
+            if copied != length {
+                break;
+            }
+            if hasher.finalize().as_bytes() != &header[length_end..] {
+                return Err(DurableRecordError::Checksum {
+                    store: self.store,
+                    path: self.path.to_path_buf(),
+                    offset: usize::try_from(cursor).unwrap_or(usize::MAX),
+                });
+            }
+            latest = Some((payload_start, length));
+            cursor = payload_end;
+        }
+        let Some((payload_start, length)) = latest else {
+            return Ok(None);
+        };
+        file.seek(SeekFrom::Start(payload_start)).map_err(|error| self.error(error))?;
+        serde_json::from_reader(file.take(length)).map(Some).map_err(|source| DurableRecordError::Serialization { store: self.store, source })
+    }
+
     pub(crate) fn reset_writer(&self) {
         self.writer.lock().take();
     }
@@ -131,7 +204,10 @@ impl RecordStore {
     pub(crate) fn remove(&self) -> Result<(), DurableRecordError> {
         self.reset_writer();
         match fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let parent = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                File::open(parent).and_then(|directory| directory.sync_all()).map_err(|error| self.error(error))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(self.error(error)),
         }

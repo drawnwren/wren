@@ -118,6 +118,39 @@ fn status_and_search_rows_reuse_bounded_hot_path_entries() {
     assert!(Arc::ptr_eq(&first_search, &search_decorations(&app, &app.active, 0..10)));
 }
 
+#[test]
+fn transient_message_replaces_the_status_filepath_then_restores_it() {
+    let (_directory, _path, mut app) = app_with_fixture("unique-status-file.rs", "fn main() {}\n", None);
+    assert!(status_text(&app).contains("unique-status-file.rs"));
+
+    app.set_message("write complete").expect("set status message");
+    let message_status = status_text(&app);
+    assert!(message_status.contains("write complete"));
+    assert!(!message_status.contains("unique-status-file.rs"));
+    assert!(app.message_deadline.is_some());
+
+    if let Some((deadline, _)) = &mut app.message_deadline {
+        *deadline = Instant::now().checked_sub(Duration::from_millis(1)).expect("past deadline");
+    }
+    assert!(app.poll_message_timeout());
+    assert!(app.message.is_empty());
+    assert!(status_text(&app).contains("unique-status-file.rs"));
+}
+
+#[test]
+fn a_new_direct_status_message_gets_a_fresh_timeout() {
+    let mut app = app_with_text("alpha\n");
+    app.set_message("first").expect("first message");
+    if let Some((deadline, _)) = &mut app.message_deadline {
+        *deadline = Instant::now().checked_sub(Duration::from_millis(1)).expect("past deadline");
+    }
+
+    app.message = "second".to_owned();
+    assert!(!app.poll_message_timeout(), "a stale timer must not clear a newer direct message");
+    assert_eq!(app.message, "second");
+    assert!(app.message_deadline.as_ref().is_some_and(|(deadline, message)| *deadline > Instant::now() && message.as_ref() == "second"));
+}
+
 #[cfg(unix)]
 fn fake_lsp_server(directory: &Path) -> (LanguageServerInvocation, PathBuf) {
     let script = directory.join("fake_lsp.py");
@@ -467,12 +500,12 @@ fn focused_agent_sidebar_forwards_input_and_terminal_escape_returns_to_editor() 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         app.poll_agent_terminal().expect("poll harness");
-        if app.agent_terminal.as_ref().is_some_and(|terminal| terminal.surface().contents().contains("HARNESS:a界b")) {
+        if app.agent_hub.sessions[0].terminal.as_ref().is_some_and(|terminal| terminal.surface().contents().contains("HARNESS:a界b")) {
             break;
         }
         thread::yield_now();
     }
-    assert!(app.agent_terminal.as_ref().is_some_and(|terminal| terminal.surface().contents().contains("HARNESS:a界b")));
+    assert!(app.agent_hub.sessions[0].terminal.as_ref().is_some_and(|terminal| terminal.surface().contents().contains("HARNESS:a界b")));
     let mut layout = dotfile_layout(80, 12);
     let rendered = grid_text(&desired_frame(&mut layout, &app));
     assert!(rendered.contains("HARNESS:a界b"));
@@ -484,12 +517,38 @@ fn focused_agent_sidebar_forwards_input_and_terminal_escape_returns_to_editor() 
 }
 
 #[test]
+#[cfg(unix)]
+fn agent_pane_preserves_omp_terminal_rendering_without_wren_reformatting() {
+    let mut app = App::open(None, None).expect("app");
+    app.resize_terminal(12, 80);
+    app.open_agent_sidebar_in("sh", &["-c", "printf '\\033[2J\\033[H\\033[1;38;2;1;2;3;48;2;9;8;7mOMP OWNED\\033[0m'; sleep 2"])
+        .expect("open OMP renderer fixture");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        app.poll_agent_terminal().expect("poll renderer");
+        if app.agent_hub.sessions[0].terminal.as_ref().is_some_and(|terminal| terminal.surface().contents().contains("OMP OWNED")) {
+            break;
+        }
+        thread::yield_now();
+    }
+    let rendered = desired_frame(&mut dotfile_layout(80, 12), &app);
+    let text = grid_text(&rendered);
+    assert!(text.contains("OMP OWNED"));
+    assert!(!text.contains("you ›") && !text.contains("omp ›") && !text.contains("prompt›") && !text.contains("change›"));
+    let owned = rendered.rows.iter().flat_map(|row| &row.cells).find(|cell| cell.grapheme == "O").expect("OMP cell");
+    assert_eq!(owned.style.foreground, Some(CellColor::Rgb(RgbColor::new(1, 2, 3))));
+    assert_eq!(owned.style.background, Some(CellColor::Rgb(RgbColor::new(9, 8, 7))));
+    assert_ne!(owned.style.attributes & 1, 0, "OMP bold attribute is preserved");
+}
+
+#[test]
 fn embedded_agent_mouse_coordinates_are_relative_to_the_harness_surface() {
     let mut app = App::open(None, None).expect("app");
     app.resize_terminal(20, 100);
     let start = ViewportLayout::terminal_sidebar_column_for_size(100, 20).expect("sidebar").saturating_add(1);
-    assert_eq!(app.agent_local_mouse_event(&TerminalInput::scroll(-3, start + 7, 4)), Some(TerminalInput::scroll(-3, 7, 4)));
-    assert_eq!(app.agent_local_mouse_event(&TerminalInput::click(start + 2, 9)), Some(TerminalInput::click(2, 9)));
+    assert_eq!(app.agent_local_mouse_event(&TerminalInput::scroll(-3, start + 7, 4)), Some(TerminalInput::scroll(-3, 7, 3)));
+    assert_eq!(app.agent_local_mouse_event(&TerminalInput::click(start + 2, 9)), Some(TerminalInput::click(2, 8)));
+    assert_eq!(app.agent_local_mouse_event(&TerminalInput::click(start + 2, 0)), None, "the session strip is Wren navigation, not OMP input");
 }
 
 #[test]
@@ -516,6 +575,14 @@ fn embedded_agent_participates_in_ctrl_w_window_navigation() {
     assert!(!app.input_focus.is_agent());
 
     app.test_input(TerminalInput::Key(terminal_control('w')));
+    app.test_input(TerminalInput::Key(terminal_control('l')));
+    assert!(app.input_focus.is_agent(), "holding Ctrl through Ctrl-W Ctrl-L focuses the agent pane");
+
+    app.test_input(TerminalInput::Key(terminal_control('w')));
+    app.test_input(TerminalInput::Key(terminal_character('h')));
+    assert!(!app.input_focus.is_agent());
+
+    app.test_input(TerminalInput::Key(terminal_control('w')));
     app.test_input(TerminalInput::Key(terminal_character('l')));
     assert!(app.input_focus.is_agent());
 
@@ -523,7 +590,7 @@ fn embedded_agent_participates_in_ctrl_w_window_navigation() {
     app.test_input(TerminalInput::Key(terminal_character('q')));
     assert!(!app.agent_sidebar_visible);
     assert!(!app.input_focus.is_agent());
-    assert!(app.agent_terminal.as_ref().is_some_and(|terminal| terminal.exit_code().is_none()));
+    assert!(app.agent_hub.sessions[0].terminal.as_ref().is_some_and(|terminal| terminal.exit_code().is_none()));
 
     app.start_buffer_picker().expect("buffer picker");
     assert!(app.picker_candidates.contains(&PickerItem::Agent), "a live hidden OMP session remains selectable as a buffer");
@@ -1390,6 +1457,7 @@ fn rejected_grammar_sequence_is_info_and_does_not_open_an_error_popup() {
 #[test]
 fn launch_workspace_lsp_survives_ctrl_o_across_roots_and_gd_stays_async() {
     let (directory, source, mut app) = app_with_fixture("main.rs", "fn main() { target(); }\n", None);
+    app.workspace_trusted = true;
     let workspace_root = app.lsp_root();
     let revision = attach_fake_root_lsp(&mut app, directory.path(), &source, &workspace_root);
     exercise_lsp_prefix_hints(&mut app);
@@ -1659,6 +1727,28 @@ fn first_hover_queues_behind_workspace_startup_without_starting_another_server()
 }
 
 #[test]
+fn oversized_line_number_marquee_ticks_without_keyboard_input() {
+    let text = FrameText::from(format!("{}target\n", "x\n".repeat(99)));
+    let cursor = text.byte_of_line(99);
+    let frame = wren_engine::EngineFrame::new(text, cursor);
+    let mut layout = dotfile_layout(24, 1);
+    layout.top_line = 99;
+
+    let first = layout.desired_editor_grid(&frame, "", None);
+    assert!(row_text(&first.rows[0]).starts_with("10 target"));
+
+    let now = Instant::now();
+    let mut next_frame = now;
+    assert!(!poll_line_number_marquee(&mut layout, now, &mut next_frame), "the first tick is the left-edge pause");
+    assert!(!poll_line_number_marquee(&mut layout, now, &mut next_frame), "the ticker must wait for its deadline");
+    let due = next_frame;
+    assert!(poll_line_number_marquee(&mut layout, due, &mut next_frame));
+
+    let second = layout.desired_editor_grid(&frame, "", None);
+    assert!(row_text(&second.rows[0]).starts_with("00 target"));
+}
+
+#[test]
 fn mouse_wheel_bursts_wait_for_the_decoder_and_coalesce_without_losing_the_next_key() {
     assert!(input_requires_render(&TerminalInput::scroll(3, 8, 12)));
     assert!((0..10_000).map(|_| TerminalInput::Ignored).all(|input| !input_requires_render(&input)), "ignored mouse motion must never publish terminal frames");
@@ -1767,7 +1857,10 @@ fn location_picker_displays_workspace_relative_paths() {
     app.start_location_picker(PickerSource::Jumps, "").expect("location picker");
 
     let overlay = app.picker_overlay().expect("picker overlay");
-    assert_eq!(overlay.rows[0].label.as_ref(), "editor.rs:1:4");
+    assert_eq!(overlay.rows[0].label.as_ref(), "editor.rs");
+    assert!(overlay.rows[0].detail.is_empty());
+    assert_eq!(overlay.preview_title.as_ref(), "editor.rs");
+    assert!(overlay.preview_line_numbers);
     assert!(!overlay.rows[0].label.contains(directory.path().to_string_lossy().as_ref()));
     assert!(app.message.contains("editor.rs:1:4"));
     assert!(!app.message.contains(directory.path().to_string_lossy().as_ref()));
@@ -2416,6 +2509,32 @@ fn dotfile_language_profiles_cover_declared_filetypes_and_tools() {
     assert_language_server_profiles();
 }
 
+#[test]
+fn bundled_language_servers_start_before_project_trust_with_a_sanitized_environment() {
+    let (_directory, _path, mut app) = app_with_fixture("main.rs", "fn main() {}\n", None);
+    assert!(app.configured_language_server().is_some());
+    let untrusted_lsp_available = app.active_language_server().is_some();
+    app.execute_ex("Trust").expect("trust workspace command");
+    assert!(app.workspace_trusted);
+    assert!(app.message.contains("workspace trusted for this session"));
+    assert_eq!(
+        app.active_language_server().is_some(),
+        untrusted_lsp_available,
+        "project trust must not defer a bundled language server that starts when its buffer opens"
+    );
+
+    let environment = app_lsp_actions::sanitized_lsp_environment([
+        ("PATH".to_owned(), "/bin".to_owned()),
+        ("LANG".to_owned(), "C".to_owned()),
+        ("SECRET_TOKEN".to_owned(), "secret".to_owned()),
+        ("LD_PRELOAD".to_owned(), "project.dylib".to_owned()),
+    ]);
+    assert_eq!(environment.get("PATH").map(AsRef::as_ref), Some("/bin"));
+    assert_eq!(environment.get("LANG").map(AsRef::as_ref), Some("C"));
+    assert!(!environment.contains_key("SECRET_TOKEN"));
+    assert!(!environment.contains_key("LD_PRELOAD"));
+}
+
 fn assert_bundled_language_profiles() {
     let bundled = [
         ("script.sh", "bash"),
@@ -2832,132 +2951,376 @@ fn test_agent_session(id: &str, name: &str) -> AgentSessionState {
     AgentSessionState::new(id.into(), name.to_owned(), serde_json::Value::Null)
 }
 
-fn sleeping_acp(directory: &Path) -> AcpClient {
-    AcpClient::start("sh", vec!["-c".into(), "sleep 5".into()], directory).expect("start inert ACP peer")
+#[test]
+#[cfg(unix)]
+fn omp_agent_switching_keeps_each_renderer_process_alive() {
+    let mut app = App::open(None, None).expect("app");
+    app.open_agent_sidebar_in("sh", &["-c", "sleep 5"]).expect("first OMP renderer fixture");
+    app.open_agent_sidebar_in("sh", &["-c", "sleep 5"]).expect("second OMP renderer fixture");
+    assert_eq!(app.agent_hub.active, Some(1));
+    app.test_input(TerminalInput::Key(terminal_control('w')));
+    app.test_input(TerminalInput::Key(terminal_character('p')));
+    assert_eq!(app.agent_hub.active, Some(0));
+    assert!(app.agent_hub.sessions.iter().all(|session| session.terminal.as_ref().is_some_and(|terminal| terminal.exit_code().is_none())));
 }
 
 #[test]
-fn native_agents_send_multiline_prompts_and_switch_without_stopping_each_other() {
+#[cfg(unix)]
+fn clean_agent_exit_closes_the_last_pane_and_returns_input_to_the_editor() {
     let mut app = App::open(None, None).expect("app");
-    app.agent_hub.client = Some(sleeping_acp(&app.root_workspace));
-    app.agent_hub.sessions = vec![test_agent_session("one", "A1"), test_agent_session("two", "A2")];
-    app.agent_hub.active = Some(0);
-    app.agent_sidebar_visible = true;
-    app.agent_terminal_mode = false;
-    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
+    app.open_agent_sidebar_in("sh", &["-c", "exit 0"]).expect("exiting OMP fixture");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !app.agent_hub.sessions.is_empty() && Instant::now() < deadline {
+        app.poll_agent_terminal().expect("poll agent exit");
+        thread::yield_now();
+    }
 
-    app.test_input(TerminalInput::Key(TerminalKey::modified(TerminalKeyCode::Enter, Modifiers::SHIFT)));
-    app.test_input(TerminalInput::Key(terminal_character('q')));
-    assert_eq!(app.agent_hub.composer, "\nq", "Shift-Enter inserts a newline instead of sending");
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Enter)));
-    assert!(app.agent_hub.composer.is_empty());
-    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Working);
-
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
-    assert_eq!(app.agent_hub.active, Some(1));
-    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Working, "switching leaves the first agent running");
-    app.agent_hub.sessions[1].state = AgentRunState::Done;
-    app.agent_hub.sessions[1].unread = true;
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
-    assert!(app.agent_hub.sessions[1].unread, "focus alone does not acknowledge completion");
-    app.test_input(TerminalInput::Key(terminal_control('a')));
-    assert!(!app.agent_hub.sessions[1].unread);
-    assert_eq!(app.agent_hub.sessions[1].state, AgentRunState::Idle);
-    let sidebar = ViewportLayout::terminal_sidebar_column_for_size(app.viewport_columns, app.viewport_rows).expect("agent sidebar");
-    app.test_input(TerminalInput::click(sidebar + 2, 0));
-    assert_eq!(app.agent_hub.active, Some(0), "clicking the rendered A1 tab switches back to it");
+    assert!(app.agent_hub.sessions.is_empty(), "a clean OMP exit closes its live session");
+    assert_eq!(app.agent_hub.active, None);
+    assert!(!app.agent_sidebar_visible, "the last clean exit releases the pane");
+    assert!(!app.input_focus.is_agent(), "keyboard input returns to the editor");
+    assert!(app.message.contains("agent pane closed"));
 }
 
-fn replay_test_app() -> App {
-    let mut first = test_agent_session("one", "A1");
-    first.replay.begin("fix cursor ownership", None);
-    first.replay.append_message(AgentReplayStepKind::Reasoning, Some("why-1".into()), "Reasoning", "The viewport must remain derived from the active cursor.");
-    first.replay.upsert_tool(
-        "edit-1".into(),
-        Some("Edit cursor projection"),
-        Some("edit"),
-        Some("completed".into()),
-        "changed src/editor.rs\n@@ -1,1 +1,1 @@\n-old projection\n+cursor-owned projection",
-        None,
-    );
-    let mut second = test_agent_session("two", "A2");
-    second.replay.begin("explain the benchmark", None);
-    second.replay.append_message(AgentReplayStepKind::Response, Some("answer-2".into()), "Agent response", "The p99 remains below the hard gate.");
+#[test]
+#[cfg(unix)]
+fn exiting_active_agent_selects_the_remaining_live_renderer() {
+    let mut app = App::open(None, None).expect("app");
+    app.open_agent_sidebar_in("sh", &["-c", "exit 0"]).expect("exiting OMP fixture");
+    app.open_agent_sidebar_in("sh", &["-c", "sleep 5"]).expect("live OMP fixture");
+    app.agent_hub.active = Some(0);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.agent_hub.sessions.len() == 2 && Instant::now() < deadline {
+        app.poll_agent_terminal().expect("poll agent exit");
+        thread::yield_now();
+    }
 
+    assert_eq!(app.agent_hub.sessions.len(), 1);
+    assert_eq!(app.agent_hub.sessions[0].name, "A2");
+    assert_eq!(app.agent_hub.active, Some(0));
+    assert!(app.agent_sidebar_visible && app.input_focus.is_agent());
+    assert!(app.message.contains("A1 exited") && app.message.contains("A2 focused"));
+}
+
+#[test]
+#[cfg(unix)]
+fn abnormal_agent_exit_retains_renderer_but_refuses_dead_terminal_input() {
+    let mut app = App::open(None, None).expect("app");
+    app.open_agent_sidebar_in("sh", &["-c", "printf FAILURE; exit 7"]).expect("failing OMP fixture");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while app.agent_hub.sessions[0].state != AgentRunState::Exited && Instant::now() < deadline {
+        app.poll_agent_terminal().expect("poll abnormal exit");
+        thread::yield_now();
+    }
+
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Exited);
+    assert!(app.agent_hub.sessions[0].terminal.as_ref().is_some_and(|terminal| terminal.surface().contents().contains("FAILURE")));
+    assert!(app.agent_sidebar_visible, "the failed renderer remains inspectable");
+    assert!(!app.input_focus.is_agent(), "dead PTY input returns to the editor");
+    app.send_active_agent_input(b"ignored").expect("dead input is handled without a broken pipe");
+    assert!(app.message.contains("has exited"));
+    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
+    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Enter)));
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Exited, "Enter cannot revive or write to the dead PTY");
+    assert!(app.message.contains("has exited"));
+}
+
+#[test]
+#[cfg(unix)]
+fn omp_multisession_strip_tracks_and_selects_independent_native_renderers() {
+    let mut app = App::open(None, None).expect("app");
+    app.resize_terminal(12, 100);
+    app.open_agent_sidebar_in("sh", &["-c", "printf '\\033[31mFIRST\\033[0m'; sleep 5"]).expect("first renderer");
+    app.open_agent_sidebar_in("sh", &["-c", "printf '\\033[34mSECOND\\033[0m'; sleep 5"]).expect("second renderer");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        app.poll_agent_terminal().expect("poll native renderers");
+        let ready = app.agent_hub.sessions[0].terminal.as_ref().is_some_and(|terminal| terminal.surface().contents().contains("FIRST"))
+            && app.agent_hub.sessions[1].terminal.as_ref().is_some_and(|terminal| terminal.surface().contents().contains("SECOND"));
+        if ready {
+            break;
+        }
+        thread::yield_now();
+    }
+    app.agent_hub.sessions[0].state = AgentRunState::Working;
+    app.agent_hub.sessions[1].state = AgentRunState::Done;
+    app.agent_hub.sessions[1].unread = true;
+    app.agent_hub.active = Some(0);
+
+    let rendered = desired_frame(&mut dotfile_layout(100, 12), &app);
+    let text = grid_text(&rendered);
+    assert!(text.contains("[● A1] ✓ A2*"), "all live sessions and states stay visible above the selected native renderer: {text}");
+    assert!(text.contains("FIRST"));
+    assert!(!text.contains("SECOND"), "inactive OMP owns a separate retained surface");
+
+    let start = ViewportLayout::terminal_sidebar_column_for_size(100, 12).expect("sidebar").saturating_add(1);
+    app.send_agent_mouse_input(&TerminalInput::click(start + 8, 0)).expect("select second agent tab");
+    assert_eq!(app.agent_hub.active, Some(1));
+    let rendered = desired_frame(&mut dotfile_layout(100, 12), &app);
+    assert!(grid_text(&rendered).contains("SECOND"));
+    app.test_input(TerminalInput::Key(terminal_control('w')));
+    app.test_input(TerminalInput::Key(terminal_character('a')));
+    assert_eq!(app.agent_hub.sessions[1].state, AgentRunState::Idle);
+    assert!(!app.agent_hub.sessions[1].unread);
+    assert!(app.agent_hub.sessions.iter().all(|session| session.terminal.as_ref().is_some_and(|terminal| terminal.exit_code().is_none())));
+}
+
+#[test]
+#[cfg(unix)]
+fn omp_acp_observer_routes_subagent_changes_into_native_rendered_replay() {
+    let mut app = App::open(None, None).expect("app");
+    app.open_agent_sidebar_in("sh", &["-c", "sleep 5"]).expect("OMP renderer fixture");
+    app.agent_hub.follow = false;
+    app.begin_agent_rendered_replay(0);
+    app.handle_omp_acp_event(
+        0,
+        OmpAcpBridgeEvent {
+            kind: "tool_start".into(),
+            actor: "reviewer".into(),
+            session_id: None,
+            session_file: None,
+            cwd: None,
+            tool_name: Some("edit".into()),
+            intent: Some("centralize delimiter matching".into()),
+            summary: None,
+            paths: vec![PathBuf::from("src/lib.rs")],
+            is_error: false,
+        },
+    )
+    .expect("route ACP observer event");
+    app.capture_pending_agent_replay(0, true);
+    let session = &app.agent_hub.sessions[0];
+    assert_eq!(session.state, AgentRunState::Working);
+    assert_eq!(session.pending_location.as_ref().map(|location| location.path.as_path()), Some(Path::new("src/lib.rs")));
+    let metadata = session.rendered_replay.frames.last().and_then(|frame| frame.acp.as_ref()).expect("semantic frame metadata");
+    assert_eq!(metadata.actor.as_ref(), "reviewer");
+    assert!(metadata.activity.contains("centralize delimiter matching"));
+    assert_eq!(metadata.location.as_ref().map(|location| location.path.as_path()), Some(Path::new("src/lib.rs")));
+    app.handle_omp_acp_event(
+        0,
+        OmpAcpBridgeEvent {
+            kind: "session_start".into(),
+            actor: "reviewer".into(),
+            session_id: Some("subagent-session".into()),
+            session_file: None,
+            cwd: None,
+            tool_name: None,
+            intent: None,
+            summary: None,
+            paths: Vec::new(),
+            is_error: false,
+        },
+    )
+    .expect("route subagent session event");
+    app.handle_omp_acp_event(
+        0,
+        OmpAcpBridgeEvent {
+            kind: "turn_end".into(),
+            actor: "reviewer".into(),
+            session_id: None,
+            session_file: None,
+            cwd: None,
+            tool_name: None,
+            intent: None,
+            summary: None,
+            paths: Vec::new(),
+            is_error: false,
+        },
+    )
+    .expect("route subagent completion");
+    assert_eq!(app.agent_hub.sessions[0].id.as_ref(), "A1", "a subagent must not replace its root OMP session identity");
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Working, "the root remains working while its subagent finishes");
+    assert!(app.agent_hub.sessions[0].rendered_replay.recording, "a subagent completion must not stop root replay capture");
+    app.handle_omp_acp_event(
+        0,
+        OmpAcpBridgeEvent {
+            kind: "turn_end".into(),
+            actor: "main".into(),
+            session_id: None,
+            session_file: None,
+            cwd: None,
+            tool_name: None,
+            intent: None,
+            summary: None,
+            paths: Vec::new(),
+            is_error: false,
+        },
+    )
+    .expect("route root completion");
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Done);
+    assert!(app.agent_hub.sessions[0].rendered_replay.finish_pending, "root completion must stop capture after the final OMP frame");
+}
+
+#[test]
+#[cfg(unix)]
+fn installed_omp_tui_and_acp_observer_share_one_live_process() {
+    let Some(program) =
+        std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|directory| directory.join("omp")).find(|candidate| candidate.is_file()))
+    else {
+        return;
+    };
+    let mut app = App::open(None, None).expect("app");
+    let (rows, columns) = app.agent_terminal_dimensions();
+    let program = program.to_string_lossy();
+    let arguments = ["--no-session", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules", "--no-title"];
+    let (terminal, observer) = app.spawn_observed_omp(&program, &arguments, rows, columns, &app.root_workspace).expect("observed OMP TUI");
+    let mut session = AgentSessionState::new("fixture".into(), "A1".to_owned(), serde_json::Value::Null).with_terminal(terminal).with_acp_observer(observer);
+    session.state = AgentRunState::Starting;
+    app.agent_hub.sessions.push(session);
+    app.agent_hub.active = Some(0);
+    app.agent_sidebar_visible = true;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.agent_hub.sessions[0].state == AgentRunState::Starting {
+        app.poll_agent_terminal().expect("poll observed OMP");
+        assert!(std::time::Instant::now() < deadline, "interactive OMP did not publish its session over the ACP observer");
+        thread::yield_now();
+    }
+    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Idle);
+    assert!(app.agent_hub.sessions[0].terminal.is_some(), "the observed process is also the native OMP renderer");
+    assert!(app.message.contains("ACP agent · session attached"));
+    app.send_active_agent_input(&[3]).expect("stop OMP fixture");
+}
+
+#[test]
+#[cfg(unix)]
+fn installed_omp_multisession_keeps_two_native_renderers_and_observers_live() {
+    let Some(program) =
+        std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|directory| directory.join("omp")).find(|candidate| candidate.is_file()))
+    else {
+        return;
+    };
+    let mut app = App::open(None, None).expect("app");
+    let (rows, columns) = app.agent_terminal_dimensions();
+    let program = program.to_string_lossy();
+    let arguments = ["--no-session", "--no-lsp", "--no-extensions", "--no-skills", "--no-rules", "--no-title"];
+    for index in 0..2 {
+        let (terminal, observer) = app.spawn_observed_omp(&program, &arguments, rows, columns, &app.root_workspace).expect("observed OMP TUI");
+        let name = format!("A{}", index + 1);
+        let mut session = AgentSessionState::new(name.clone().into(), name, serde_json::Value::Null).with_terminal(terminal).with_acp_observer(observer);
+        session.state = AgentRunState::Starting;
+        app.agent_hub.sessions.push(session);
+    }
+    app.agent_hub.active = Some(0);
+    app.agent_sidebar_visible = true;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while app.agent_hub.sessions.iter().any(|session| session.state == AgentRunState::Starting) {
+        app.poll_agent_terminal().expect("poll both observed OMP processes");
+        assert!(std::time::Instant::now() < deadline, "both interactive OMP processes did not publish their sessions");
+        thread::yield_now();
+    }
+    assert!(app.agent_hub.sessions.iter().all(|session| {
+        session.state == AgentRunState::Idle
+            && session.terminal.as_ref().is_some_and(|terminal| terminal.exit_code().is_none())
+            && session.acp_observer.is_some()
+    }));
+    for index in 0..app.agent_hub.sessions.len() {
+        app.agent_hub.active = Some(index);
+        app.send_active_agent_input(&[3]).expect("stop OMP fixture");
+    }
+}
+
+fn omp_frame(text: &str, foreground: RgbColor, bytes: usize) -> AgentRenderedFrame {
+    AgentRenderedFrame {
+        rows: vec![CellRow {
+            cells: text
+                .chars()
+                .map(|character| ViewCell {
+                    grapheme: character.to_string().into(),
+                    width: 1,
+                    style: CellStyle { attributes: 0, foreground: Some(CellColor::Rgb(foreground)), background: Some(CellColor::Palette(0)) },
+                })
+                .collect(),
+        }],
+        cursor: (text.chars().count(), 0),
+        bytes,
+        acp: None,
+    }
+}
+
+#[test]
+fn omp_replay_preserves_renderer_cells_and_independent_agent_positions() {
+    let red = RgbColor::new(120, 4, 8);
+    let blue = RgbColor::new(3, 20, 140);
+    let mut first = test_agent_session("one", "A1");
+    first.rendered_replay.begin(omp_frame("OMP why", red, 256));
+    first.rendered_replay.capture(omp_frame("OMP change", blue, 256));
+    let mut second = test_agent_session("two", "A2");
+    second.rendered_replay.begin(omp_frame("OMP second", red, 256));
     let mut app = App::open(None, None).expect("app");
     app.agent_hub.sessions = vec![first, second];
     app.agent_hub.active = Some(0);
     app.agent_sidebar_visible = true;
     app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
-    app
-}
 
-fn assert_active_change_replay(app: &mut App) {
-    app.test_input(TerminalInput::Key(terminal_control('b')));
-    assert!(matches!(app.agent_hub.sessions[0].replay.current(), Some((1, AgentReplayStep { kind: AgentReplayStepKind::Change, .. }))));
-    let rendered = grid_text(&desired_frame(&mut dotfile_layout(app.viewport_columns, app.viewport_rows), app));
-    assert!(rendered.contains("fix cursor ownership"));
-    assert!(rendered.contains("why"));
-    assert!(rendered.contains("viewport must"));
-    assert!(rendered.contains("remain derived"));
-    assert!(rendered.contains("-old projection"));
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::PageDown)));
-    let scrolled = grid_text(&desired_frame(&mut dotfile_layout(app.viewport_columns, app.viewport_rows), app));
-    assert!(scrolled.contains("+cursor-owned"));
-    assert!(scrolled.contains("projection"));
-}
+    app.test_input(TerminalInput::Key(terminal_control('w')));
+    app.test_input(TerminalInput::Key(terminal_character('b')));
+    let rendered = desired_frame(&mut dotfile_layout(app.viewport_columns, app.viewport_rows), &app);
+    let rendered_text = grid_text(&rendered);
+    assert!(rendered_text.contains("OMP change"));
+    assert!(!rendered_text.contains("prompt›") && !rendered_text.contains("why   ›") && !rendered_text.contains("change›"));
+    assert!(rendered.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.grapheme == "O" && cell.style.foreground == Some(CellColor::Rgb(blue))));
 
-fn assert_per_agent_replay_cursor(app: &mut App) {
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
-    assert_eq!(app.agent_hub.active, Some(1));
-    assert!(app.agent_hub.sessions[1].replay.current().is_none());
-    app.test_input(TerminalInput::Key(terminal_control('b')));
-    assert!(matches!(app.agent_hub.sessions[1].replay.current(), Some((0, AgentReplayStep { kind: AgentReplayStepKind::Response, .. }))));
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
-    assert!(app.agent_hub.sessions[0].replay.current().is_some(), "A1 keeps its replay position while A2 is inspected");
-    app.test_input(TerminalInput::Key(terminal_control('e')));
-    assert!(app.agent_hub.sessions[0].replay.current().is_none(), "forward from the newest step returns to live output");
+    app.test_input(TerminalInput::Key(terminal_control('w')));
+    app.test_input(TerminalInput::Key(terminal_character('b')));
+    let previous = desired_frame(&mut dotfile_layout(app.viewport_columns, app.viewport_rows), &app);
+    assert!(grid_text(&previous).contains("OMP why"));
+    app.test_input(TerminalInput::Key(terminal_control('w')));
+    app.test_input(TerminalInput::Key(terminal_character('n')));
+    app.test_input(TerminalInput::Key(terminal_control('w')));
+    app.test_input(TerminalInput::Key(terminal_character('b')));
+    assert!(app.agent_hub.sessions[0].rendered_replay.current().is_some());
+    assert!(app.agent_hub.sessions[1].rendered_replay.current().is_some());
 }
 
 #[test]
-fn acp_replay_is_latest_prompt_scoped_and_independent_for_each_agent() {
-    let mut app = replay_test_app();
-    assert_active_change_replay(&mut app);
-    assert_per_agent_replay_cursor(&mut app);
-    app.agent_hub.client = Some(sleeping_acp(&app.root_workspace));
-    app.agent_hub.composer = "newest prompt".to_owned();
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Enter)));
-    assert_eq!(app.agent_hub.sessions[0].replay.prompt, "newest prompt");
-    assert!(app.agent_hub.sessions[0].replay.steps.is_empty(), "a new prompt replaces the prior replay buffer");
+fn omp_replay_navigation_skips_unlabelled_repaints_when_acp_anchors_exist() {
+    let color = RgbColor::new(12, 34, 56);
+    let mut replay = AgentRenderedReplay::default();
+    replay.begin(omp_frame("prompt", color, 128));
+    replay.capture(omp_frame("token repaint", color, 128));
+    let mut tool = omp_frame("OMP edit rendering", color, 128);
+    tool.acp = Some(AgentReplayMetadata {
+        actor: "subagent:reviewer".into(),
+        activity: "edit · fix cursor ownership".into(),
+        location: Some(AcpLocation { path: PathBuf::from("crates/wren-tui/src/app/agent.rs"), line: None }),
+    });
+    replay.capture(tool);
+    replay.capture(omp_frame("more token repaint", color, 128));
+    let mut completed = omp_frame("OMP final rendering", color, 128);
+    completed.acp = Some(AgentReplayMetadata { actor: "main".into(), activity: "turn complete".into(), location: None });
+    replay.capture(completed);
+
+    assert!(replay.back());
+    assert_eq!(replay.current().and_then(|(_, frame)| frame.acp.as_ref()).map(|metadata| metadata.activity.as_ref()), Some("turn complete"));
+    assert!(replay.back());
+    assert_eq!(replay.current().and_then(|(_, frame)| frame.acp.as_ref()).map(|metadata| metadata.activity.as_ref()), Some("edit · fix cursor ownership"));
+    assert!(!replay.back(), "back at the earliest ACP anchor must not jump to an unrelated terminal repaint");
+    assert!(replay.forward());
+    assert_eq!(replay.current().and_then(|(_, frame)| frame.acp.as_ref()).map(|metadata| metadata.activity.as_ref()), Some("turn complete"));
+    assert!(replay.forward());
+    assert!(replay.current().is_none(), "forward from the newest ACP anchor returns to live OMP");
 }
 
 #[test]
-fn acp_replay_keeps_the_newest_steps_within_its_hard_bounds() {
-    let mut replay = AgentTurnReplay::default();
-    replay.begin("bounded latest prompt", None);
-    for step in 0..(AgentTurnReplay::MAX_STEPS + 8) {
-        replay.append_message(AgentReplayStepKind::Response, Some(format!("response-{step}").into()), "Agent response", &format!("response {step}"));
+fn omp_rendered_replay_is_latest_prompt_scoped_and_hard_bounded() {
+    let mut replay = AgentRenderedReplay::default();
+    replay.begin(omp_frame("old prompt", RgbColor::new(1, 2, 3), 64 * 1024));
+    for step in 0..(AgentRenderedReplay::MAX_FRAMES + 32) {
+        replay.capture(omp_frame(&format!("OMP frame {step}"), RgbColor::new(1, 2, 3), 64 * 1024));
     }
-    assert_eq!(replay.steps.len(), AgentTurnReplay::MAX_STEPS);
-    assert!(!replay.steps.iter().any(|step| step.key.as_deref() == Some("response-0")));
-    assert!(replay.steps.iter().any(|step| step.key.as_deref() == Some("response-519")));
-
-    for step in 0..24 {
-        replay.upsert_tool(
-            format!("large-edit-{step}").into(),
-            Some("Edit large semantic change"),
-            Some("edit"),
-            Some("completed".into()),
-            &"x".repeat(AgentTurnReplay::MAX_STEP_BYTES),
-            None,
-        );
-    }
-    assert!(replay.steps.len() <= AgentTurnReplay::MAX_STEPS);
-    assert!(replay.bytes <= AgentTurnReplay::MAX_BYTES);
-    assert!(replay.steps.iter().any(|step| step.key.as_deref() == Some("large-edit-23")));
+    assert!(replay.frames.len() <= AgentRenderedReplay::MAX_FRAMES);
+    assert!(replay.bytes <= AgentRenderedReplay::MAX_BYTES);
+    assert!(
+        replay.frames.last().is_some_and(|frame| frame.rows[0].cells.iter().map(|cell| cell.grapheme.as_str()).collect::<String>().contains("OMP frame 287"))
+    );
     assert!(replay.back());
     assert!(replay.current().is_some(), "bounded replay navigation always lands on a retained step");
+    replay.finish_after_poll();
+    assert!(replay.recording, "turn completion keeps the final terminal poll inside the replay");
+    replay.finish_poll();
+    assert!(!replay.recording, "replay capture stops immediately after the completion poll");
+    replay.begin(omp_frame("new prompt", RgbColor::new(4, 5, 6), 128));
+    assert_eq!(replay.frames.len(), 1, "submitting a new prompt replaces the prior rendered replay");
 }
 
 fn poll_agent_until(app: &mut App, deadline: std::time::Instant, label: &str, ready: impl Fn(&App) -> bool) {
@@ -2969,7 +3332,7 @@ fn poll_agent_until(app: &mut App, deadline: std::time::Instant, label: &str, re
 }
 
 #[test]
-fn loading_an_agent_keeps_history_streamed_before_the_load_response() {
+fn acp_sidecar_discovers_resumable_omp_sessions_without_rendering_them() {
     let directory = tempfile::tempdir().expect("temporary workspace");
     let mut app = App::open(None, None).expect("app");
     app.root_workspace = directory.path().to_path_buf();
@@ -2978,80 +3341,14 @@ IFS= read -r initialize
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"fake","title":"Fake","version":"1"},"authMethods":[],"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{}}}}}'
 IFS= read -r list
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessions":[{"sessionId":"stored","title":"Stored task"}]}}'
-IFS= read -r load
-printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stored","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"earlier question"}}}}'
-printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"stored","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"earlier answer"}}}}'
-printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}'
 sleep 5
 "#;
     app.start_agent_protocol_in("sh", vec!["-c".into(), script.into()]);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     poll_agent_until(&mut app, deadline, "session list", |app| app.agent_hub.session_list_ready);
-    app.agent_sidebar_visible = true;
-    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
-    app.test_input(TerminalInput::Key(terminal_control('r')));
-    assert_eq!(app.agent_hub.sessions.len(), 1, "the loading tab exists before replay begins");
-    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Starting);
-
-    poll_agent_until(&mut app, deadline, "session load", |app| !app.agent_hub.loading_sessions.contains("stored"));
-    let transcript = app.agent_hub.sessions[0].transcript.iter().map(|line| line.text.as_str()).collect::<String>();
-    assert!(transcript.contains("earlier question"));
-    assert!(transcript.contains("earlier answer"));
-    assert_eq!(app.agent_hub.sessions[0].replay.prompt, "earlier question");
-    assert!(
-        matches!(app.agent_hub.sessions[0].replay.steps.as_slice(), [AgentReplayStep { kind: AgentReplayStepKind::Response, detail, .. }] if detail == "earlier answer")
-    );
-    assert_eq!(app.agent_hub.sessions[0].state, AgentRunState::Idle);
-}
-
-#[test]
-fn native_agent_mouse_scroll_pauses_follow_and_explicit_jump_uses_acp_location() {
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let first = fixture_file(directory.path(), "first.rs", "fn first() {}\n");
-    let target = fixture_file(directory.path(), "target.rs", (1..=30).map(|line| format!("line {line}\n")).collect::<String>());
-    let mut app = App::open(Some(&first), None).expect("app");
-    app.root_workspace = directory.path().to_path_buf();
-    let mut session = test_agent_session("one", "A1");
-    session.pending_location = Some(AcpLocation { path: target.clone(), line: Some(20) });
-    session.append(AgentSidebarLineKind::Agent, &"output\n".repeat(80));
-    app.agent_hub.sessions.push(session);
-    app.agent_hub.active = Some(0);
-    app.agent_sidebar_visible = true;
-    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
-
-    app.test_input(TerminalInput::scroll(-4, 99, 4));
-    assert!(!app.agent_hub.follow);
-    assert_eq!(app.agent_hub.scroll_rows, 4);
-    app.test_input(TerminalInput::Key(terminal_control('o')));
-    assert!(app.active.document.presentation_path().is_some_and(|path| same_path(path, &target)));
-    assert_eq!(app.active.editor.primary_cursor(), app.active.editor.text().byte_of_line(19));
-    assert!(app.message.contains("target.rs"));
-    assert!(!app.message.contains(directory.path().to_string_lossy().as_ref()), "follow status uses a workspace-relative path");
-}
-
-#[test]
-fn simultaneous_agent_permissions_remain_bound_to_their_sessions() {
-    let mut app = App::open(None, None).expect("app");
-    app.agent_hub.client = Some(sleeping_acp(&app.root_workspace));
-    app.agent_hub.sessions = vec![test_agent_session("one", "A1"), test_agent_session("two", "A2")];
-    app.agent_hub.active = Some(0);
-    app.agent_sidebar_visible = true;
-    app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
-    for (request, session) in [(1, "one"), (2, "two")] {
-        app.agent_hub.pending_permissions.push(AgentPermission {
-            request_id: serde_json::json!(request),
-            session_id: session.into(),
-            title: "Run command".into(),
-            options: vec![AgentPermissionOption { id: "allow_once".into(), name: "Allow once".into() }],
-        });
-    }
-
-    app.test_input(TerminalInput::Key(terminal_character('1')));
-    assert_eq!(app.agent_hub.pending_permissions.len(), 1);
-    assert_eq!(app.agent_hub.pending_permissions[0].session_id.as_ref(), "two");
-    app.test_input(TerminalInput::Key(terminal_key(TerminalKeyCode::Tab)));
-    app.test_input(TerminalInput::Key(terminal_character('1')));
-    assert!(app.agent_hub.pending_permissions.is_empty());
+    assert_eq!(app.agent_hub.stored_sessions.len(), 1);
+    assert_eq!(app.agent_hub.stored_sessions[0].session_id.as_ref(), "stored");
+    assert!(app.agent_hub.sessions.is_empty(), "discovery does not create a Wren-rendered transcript surface");
 }
 
 fn wait_for_task(app: &mut App) {

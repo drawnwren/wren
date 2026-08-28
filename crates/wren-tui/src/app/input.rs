@@ -19,6 +19,9 @@ impl App {
             let TerminalInput::Key(key) = input else { return Ok(()) };
             return self.handle_substitution_confirmation(key);
         }
+        if let TerminalInput::Mouse { action: MouseAction::Scroll(lines), column, row } = &input {
+            return self.handle_mouse_scroll_at(*lines, *column, *row);
+        }
         if self.agent_sidebar_visible && self.input_focus.is_agent() {
             return self.handle_agent_input(input);
         }
@@ -40,7 +43,6 @@ impl App {
                 }
                 Ok(())
             }
-            TerminalInput::Mouse { action: MouseAction::Scroll(lines), column, row } => self.handle_mouse_scroll_at(lines, column, row),
             // The application loop owns rendered geometry and handles clicks
             // through `handle_mouse_click` before generic input dispatch.
             TerminalInput::Mouse { .. } | TerminalInput::Ignored | TerminalInput::Resized(_) => Ok(()),
@@ -679,8 +681,19 @@ impl App {
         let Some(prefix) = self.normal_prefix.take() else {
             return Ok(false);
         };
-        if !key.command_modified() {
-            let character = match key.code {
+        let held_control_window_key = if prefix == '\u{17}' && key.control() {
+            match key.code {
+                TerminalKeyCode::Char(character) if matches!(character.to_ascii_lowercase(), 'h' | 'j' | 'k' | 'l' | 'w') => {
+                    Some(character.to_ascii_lowercase())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let character = match held_control_window_key {
+            Some(character) => Some(character),
+            None if !key.command_modified() => match key.code {
                 TerminalKeyCode::Char(character) if prefix == '\u{17}' && character.is_ascii_uppercase() && character != 'W' => {
                     Some(character.to_ascii_lowercase())
                 }
@@ -691,10 +704,11 @@ impl App {
                 TerminalKeyCode::Right if prefix == '\u{17}' => Some('l'),
                 TerminalKeyCode::Escape if prefix == '\u{17}' => return self.set_message(String::new()).map(|()| true),
                 _ => None,
-            };
-            if let Some(character) = character {
-                return self.handle_normal_prefix_pair(prefix, character, key);
-            }
+            },
+            None => None,
+        };
+        if let Some(character) = character {
+            return self.handle_normal_prefix_pair(prefix, character, key);
         }
         if prefix == '\u{17}' {
             self.message = "unknown Ctrl-W command".to_owned();
@@ -981,7 +995,7 @@ impl App {
             .with("selection.nonempty", !self.active.editor.selection_byte_range().is_empty())
             .with("lsp.available", self.lsp_ready_for_active())
             .with("document.class", class)
-            .with("workspace.trusted", false);
+            .with("workspace.trusted", self.workspace_trusted);
         matches!(evaluate_expression(condition, &context), Ok(Value::Bool(true)))
     }
 

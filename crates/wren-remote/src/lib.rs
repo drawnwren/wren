@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "client"))]
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -20,6 +20,9 @@ pub const REMOTE_PROTOCOL_MAJOR: u16 = wren_proto::PROTOCOL_MAJOR as u16;
 pub const REMOTE_PROTOCOL_MINOR: u16 = wren_proto::PROTOCOL_MINOR as u16;
 #[cfg(any(test, feature = "client"))]
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SEARCH_QUERY_BYTES: usize = 4 * 1024;
+const MAX_SEARCH_PREVIEW_BYTES: usize = 4 * 1024;
+const MAX_SEARCH_RESULT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum RemoteError {
@@ -31,6 +34,8 @@ pub enum RemoteError {
     IncompatibleProtocol { local: u16, remote: u16 },
     #[error("remote frame length {0} exceeds the configured maximum")]
     FrameTooLarge(usize),
+    #[error("remote search query is {actual} bytes, exceeding limit {limit}")]
+    SearchQueryTooLarge { actual: usize, limit: usize },
     #[error("cache content failed hash validation")]
     HashMismatch,
     #[error("remote path escapes the workspace namespace")]
@@ -133,6 +138,7 @@ pub struct OpenSshChannel {
     output: ChildStdout,
     encoder: wren_proto::FramedEncoder,
     decoder: wren_proto::FramedDecoder,
+    max_frame_bytes: usize,
 }
 
 #[cfg(any(test, feature = "client"))]
@@ -148,16 +154,17 @@ impl OpenSshChannel {
             output,
             encoder: wren_proto::FramedEncoder::with_capacity(64 * 1024),
             decoder: wren_proto::FramedDecoder::with_capacity(64 * 1024),
+            max_frame_bytes: MAX_FRAME_BYTES,
         })
     }
 
     pub fn send(&mut self, envelope: &wren_proto::Envelope) -> Result<(), RemoteError> {
-        self.encoder.write(&mut self.input, envelope, MAX_FRAME_BYTES)?;
+        self.encoder.write(&mut self.input, envelope, self.max_frame_bytes)?;
         Ok(())
     }
 
     pub fn receive(&mut self) -> Result<Option<wren_proto::Envelope>, RemoteError> {
-        Ok(self.decoder.read(&mut self.output, MAX_FRAME_BYTES)?)
+        Ok(self.decoder.read(&mut self.output, self.max_frame_bytes)?)
     }
 
     fn request<T>(
@@ -183,26 +190,32 @@ impl OpenSshChannel {
     }
 
     pub fn handshake(&mut self, request_id: u64, capabilities: &RemoteCapabilities) -> Result<RemoteCapabilities, RemoteError> {
-        let remote = self.request(
+        let (remote, remote_limit) = self.request(
             request_id,
             wren_proto::envelope::Payload::Hello(wren_proto::Hello {
                 major: u32::from(capabilities.protocol_major),
                 minor: u32::from(capabilities.protocol_minor),
                 capabilities: capabilities.features.iter().map(ToString::to_string).collect(),
-                max_frame_bytes: MAX_FRAME_BYTES as u64,
+                max_frame_bytes: self.max_frame_bytes as u64,
             }),
             |payload| {
                 let wren_proto::envelope::Payload::HelloAck(ack) = payload else {
                     return Err(RemoteError::UnexpectedResponse);
                 };
-                Ok(Some(RemoteCapabilities {
-                    protocol_major: u16::try_from(ack.major).unwrap_or(u16::MAX),
-                    protocol_minor: u16::try_from(ack.minor).unwrap_or(u16::MAX),
-                    features: ack.capabilities.into_iter().map(String::into_boxed_str).collect(),
-                }))
+                let remote_limit = usize::try_from(ack.max_frame_bytes).unwrap_or(usize::MAX).max(1);
+                Ok(Some((
+                    RemoteCapabilities {
+                        protocol_major: u16::try_from(ack.major).unwrap_or(u16::MAX),
+                        protocol_minor: u16::try_from(ack.minor).unwrap_or(u16::MAX),
+                        features: ack.capabilities.into_iter().map(String::into_boxed_str).collect(),
+                    },
+                    remote_limit,
+                )))
             },
         )?;
-        capabilities.negotiate(&remote)
+        let negotiated = capabilities.negotiate(&remote)?;
+        self.max_frame_bytes = self.max_frame_bytes.min(remote_limit);
+        Ok(negotiated)
     }
 
     pub fn call(&mut self, request_id: u64, call: &RemoteCall) -> Result<RemoteReply, RemoteError> {
@@ -306,6 +319,11 @@ impl RemoteWorkspaceClient {
     pub fn connect(spec: &OpenSshSpec) -> Result<Self, RemoteError> {
         let (transport, negotiated_control, negotiated_bulk) = Self::connect_transport(spec)?;
         Ok(Self { spec: spec.clone(), transport, next_request_id: 3, negotiated_control, negotiated_bulk })
+    }
+
+    #[must_use]
+    pub const fn negotiated_frame_limits(&self) -> (usize, usize) {
+        (self.transport.control.max_frame_bytes, self.transport.bulk.max_frame_bytes)
     }
 
     fn connect_transport(spec: &OpenSshSpec) -> Result<(DualOpenSshTransport, RemoteCapabilities, RemoteCapabilities), RemoteError> {
@@ -413,10 +431,13 @@ impl RemoteWorkspaceClient {
     pub fn save(&mut self, request: &SaveRequest) -> Result<Saved, RemoteError> {
         let request_id = self.request_id();
         self.transport.control.request(request_id, wren_proto::envelope::Payload::SaveRequest(request.clone()), |payload| {
-            let wren_proto::envelope::Payload::Saved(saved) = payload else {
+            let wren_proto::envelope::Payload::SaveResult(result) = payload else {
                 return Err(RemoteError::UnexpectedResponse);
             };
-            Ok(Some(saved))
+            match result {
+                wren_proto::SaveResult::Saved(saved) => Ok(Some(saved)),
+                wren_proto::SaveResult::Failed { message } => Err(RemoteError::Peer(message)),
+            }
         })
     }
 
@@ -506,20 +527,18 @@ fn scan_directory(
         let relative = path.strip_prefix(root).map_err(|_| RemoteError::InvalidPath)?;
         let key = normalized_relative(relative)?;
         let file_type = metadata.file_type();
-        let (kind, symlink_target, content_hash, tree_hash) = match (file_type.is_symlink(), file_type.is_dir()) {
-            (true, _) => {
-                let target = fs::read_link(&path)?.to_string_lossy().into_owned().into_boxed_str();
-                let hash = *blake3::hash(target.as_bytes()).as_bytes();
-                (ManifestEntryKind::Symlink, Some(target), Some(hash), None)
-            }
-            (false, true) => {
-                let hash = scan_directory(root, &path, generation, entries)?;
-                (ManifestEntryKind::Directory, None, None, Some(hash))
-            }
-            (false, false) => {
-                let hash = hash_file(&path)?;
-                (ManifestEntryKind::File, None, Some(hash), None)
-            }
+        let (kind, symlink_target, content_hash, tree_hash) = if file_type.is_symlink() {
+            let target = fs::read_link(&path)?.to_string_lossy().into_owned().into_boxed_str();
+            let hash = *blake3::hash(target.as_bytes()).as_bytes();
+            (ManifestEntryKind::Symlink, Some(target), Some(hash), None)
+        } else if file_type.is_dir() {
+            let hash = scan_directory(root, &path, generation, entries)?;
+            (ManifestEntryKind::Directory, None, None, Some(hash))
+        } else if file_type.is_file() {
+            let hash = hash_file(&path)?;
+            (ManifestEntryKind::File, None, Some(hash), None)
+        } else {
+            continue;
         };
         tree.update(key.as_bytes());
         tree.update(&[kind as u8]);
@@ -655,27 +674,66 @@ impl RemoteWorkspaceStorage {
         if needle.is_empty() || maximum_results == 0 {
             return Ok(Vec::new());
         }
+        if needle.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(RemoteError::SearchQueryTooLarge { actual: needle.len(), limit: MAX_SEARCH_QUERY_BYTES });
+        }
         let manifest = self.manifest(WorkspaceGeneration::new(0))?;
         let mut hits = Vec::new();
+        let mut result_bytes = 0_usize;
         for entry in manifest.entries.values() {
             if entry.kind != ManifestEntryKind::File {
                 continue;
             }
-            let bytes = fs::read(self.workspace_path(&entry.path)?)?;
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            for (line, line_text) in text.lines().enumerate() {
-                for (column, matched) in line_text.match_indices(needle) {
-                    hits.push(SearchHit { path: entry.path.clone(), line, byte_range: column..column + matched.len(), preview: line_text.into() });
+            let mut reader = io::BufReader::new(File::open(self.workspace_path(&entry.path)?)?);
+            let mut line_text = String::new();
+            let mut line = 0_usize;
+            loop {
+                line_text.clear();
+                if reader.read_line(&mut line_text)? == 0 {
+                    break;
+                }
+                let searchable = line_text.trim_end_matches(['\r', '\n']);
+                for (column, matched) in searchable.match_indices(needle) {
+                    let (byte_range, preview) = bounded_search_preview(searchable, column..column.saturating_add(matched.len()));
+                    let hit_bytes = entry.path.len().saturating_add(preview.len()).saturating_add(std::mem::size_of::<SearchHit>());
+                    if result_bytes.saturating_add(hit_bytes) > MAX_SEARCH_RESULT_BYTES {
+                        return Ok(hits);
+                    }
+                    result_bytes = result_bytes.saturating_add(hit_bytes);
+                    hits.push(SearchHit { path: entry.path.clone(), line, byte_range, preview });
                     if hits.len() >= maximum_results {
                         return Ok(hits);
                     }
                 }
+                line = line.saturating_add(1);
             }
         }
         Ok(hits)
     }
+}
+
+fn bounded_search_preview(line: &str, matched: std::ops::Range<usize>) -> (std::ops::Range<usize>, Box<str>) {
+    if line.len() <= MAX_SEARCH_PREVIEW_BYTES {
+        return (matched, line.into());
+    }
+    let matched_bytes = matched.end.saturating_sub(matched.start);
+    let context_bytes = MAX_SEARCH_PREVIEW_BYTES.saturating_sub(matched_bytes);
+    let mut start = matched.start.saturating_sub(context_bytes / 2);
+    while !line.is_char_boundary(start) {
+        start = start.saturating_sub(1);
+    }
+    let mut end = start.saturating_add(MAX_SEARCH_PREVIEW_BYTES).min(line.len());
+    while !line.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    if end < matched.end {
+        end = matched.end;
+        start = end.saturating_sub(MAX_SEARCH_PREVIEW_BYTES);
+        while !line.is_char_boundary(start) {
+            start = start.saturating_sub(1);
+        }
+    }
+    (matched.start.saturating_sub(start)..matched.end.saturating_sub(start), line[start..end].into())
 }
 
 impl BlobCache {
@@ -997,6 +1055,37 @@ mod tests {
         assert_eq!(shell_quote("work dir/it's"), "'work dir/it'\\''s'");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn manifest_skips_socket_entries_instead_of_opening_them() {
+        use std::os::unix::net::UnixListener;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        fs::write(directory.path().join("regular"), "content").expect("regular file");
+        let _socket = UnixListener::bind(directory.path().join("service.sock")).expect("socket");
+        let manifest = MerkleManifest::scan(directory.path(), WorkspaceGeneration::new(1)).expect("manifest");
+        assert!(manifest.entries.contains_key("regular"));
+        assert!(!manifest.entries.contains_key("service.sock"));
+    }
+
+    #[test]
+    fn remote_search_bounds_repeated_long_line_previews_and_total_bytes() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let workspace = directory.path().join("workspace");
+        fs::create_dir(&workspace).expect("workspace");
+        fs::write(workspace.join("minified.js"), "needle ".repeat(100_000)).expect("large line");
+        let storage = RemoteWorkspaceStorage::open(&workspace, directory.path().join("cache"), 1024 * 1024).expect("storage");
+        let hits = storage.search("needle", 100_000).expect("bounded search");
+        assert!(!hits.is_empty());
+        assert!(hits.len() < 100_000, "the byte budget must stop a high-cardinality line");
+        assert!(hits.iter().all(|hit| { hit.preview.len() <= MAX_SEARCH_PREVIEW_BYTES + 3 && hit.preview.get(hit.byte_range.clone()) == Some("needle") }));
+        let bytes = hits.iter().map(|hit| hit.path.len().saturating_add(hit.preview.len()).saturating_add(std::mem::size_of::<SearchHit>())).sum::<usize>();
+        assert!(bytes <= MAX_SEARCH_RESULT_BYTES);
+        assert!(matches!(
+            storage.search(&"x".repeat(MAX_SEARCH_QUERY_BYTES + 1), 1),
+            Err(RemoteError::SearchQueryTooLarge { actual, limit: MAX_SEARCH_QUERY_BYTES }) if actual == MAX_SEARCH_QUERY_BYTES + 1
+        ));
+    }
     #[test]
     fn capability_negotiation_intersects_minor_features() {
         let local = RemoteCapabilities { protocol_major: 1, protocol_minor: 2, features: ["manifest".into(), "fastcdc".into()].into_iter().collect() };

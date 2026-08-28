@@ -14,7 +14,9 @@ use wren_types::{Transaction, TransactionError};
 
 #[cfg(any(test, feature = "conformance"))]
 pub use editor::VisualSelection;
-pub use editor::{DurableUndoState, Editor, EditorState, EngineError, InsertStyle, Mode, RegisterValue, SearchDirection, TransactionBatch, UndoGroup};
+pub use editor::{
+    DurableUndoState, Editor, EditorState, EngineError, InsertStyle, Mode, RegisterValue, SearchDirection, TransactionBatch, TransactionLog, UndoGroup,
+};
 pub use search::{CaseOverride, VimPattern, VimReplacement, resolve_previous_replacement};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

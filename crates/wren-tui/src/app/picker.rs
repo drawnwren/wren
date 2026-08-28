@@ -143,6 +143,9 @@ impl App {
                     };
                     MenuOverlayRow { label: format!("{label}{}", if is_directory { "/" } else { "" }).into(), detail: detail.into(), source: None }
                 }
+                PickerItem::Location(entry) if source == PickerSource::Jumps => {
+                    MenuOverlayRow { label: workspace_path_label(&entry.path, &workspace_root).into(), detail: "".into(), source: None }
+                }
                 PickerItem::Location(entry) => MenuOverlayRow {
                     label: format!("{}:{}:{}", workspace_path_label(&entry.path, &workspace_root), entry.line, entry.column).into(),
                     detail: compact(&entry.text, 80).into(),
@@ -163,6 +166,7 @@ impl App {
             preview_title: self.picker_preview_title.as_str().into(),
             preview: self.picker_preview.as_str().into(),
             preview_scroll: self.picker_preview_scroll,
+            preview_line_numbers: self.picker_items.get(self.picker_index).is_some_and(|item| matches!(item, PickerItem::Location(_))),
             preview_highlight_line: self.picker_preview_highlight_line,
             preview_decorations: self.picker_preview_decorations.clone(),
             footer: "↑/↓ select  ⏎ open  C-u/d preview  Esc close".into(),
@@ -188,7 +192,7 @@ impl App {
             self.picker_preview = "No matching entries".to_owned();
             return;
         };
-        self.picker_preview_title = path.display().to_string();
+        self.picker_preview_title = workspace_path_label(&path, &self.workspace_root());
         if path.is_dir() {
             self.picker_preview = std::fs::read_dir(&path).map_or_else(
                 |error| format!("Unable to preview directory: {error}"),
@@ -283,7 +287,7 @@ impl App {
             .chain(self.inactive.iter())
             .filter_map(|buffer| buffer.document.presentation_path())
             .map(|path| PickerItem::Path(path.to_path_buf()))
-            .chain((self.agent_terminal.is_some() || self.agent_hub.client.is_some() || !self.agent_hub.sessions.is_empty()).then_some(PickerItem::Agent))
+            .chain((self.agent_hub.client.is_some() || !self.agent_hub.sessions.is_empty()).then_some(PickerItem::Agent))
             .collect::<Vec<_>>();
         if candidates.is_empty() {
             return self.set_message("no named buffers".to_owned());

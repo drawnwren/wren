@@ -279,6 +279,10 @@ impl App {
 
     pub(super) fn status_overlay(&self) -> Arc<StatusOverlay> {
         let (line, column) = self.active.editor.cursor_line_column();
+        self.status_overlay_at(line, column)
+    }
+
+    pub(super) fn status_overlay_at(&self, line: usize, column: usize) -> Arc<StatusOverlay> {
         let text = self.active.editor.text();
         let line_count = text.line_of_byte(text.len_bytes()).saturating_add(1);
         let diagnostic_count =
@@ -342,13 +346,12 @@ impl App {
         .into_iter()
         .flatten()
         .collect();
-        left.push(StatusSegment { text: format!(" {path}{flags} ").into(), style: section_c });
-        if !self.message.is_empty() {
-            left.push(StatusSegment {
-                text: format!(" {} ", self.message).into(),
-                style: section_c.with_foreground(CellColor::Rgb(self.theme.color(CatppuccinColor::Subtext0))),
-            });
-        }
+        let (label, label_style) = if self.message.is_empty() {
+            (path.as_str(), section_c)
+        } else {
+            (self.message.as_str(), section_c.with_foreground(CellColor::Rgb(self.theme.color(CatppuccinColor::Subtext0))))
+        };
+        left.push(StatusSegment { text: format!(" {label}{flags} ").into(), style: label_style });
         let progress = (line + 1).saturating_mul(100).checked_div(line_count).unwrap_or(100);
         let language = language_bundle(self.active.document.presentation_path()).language_id;
         let right = vec![
@@ -390,7 +393,7 @@ impl App {
             .with("selection.nonempty", false)
             .with("document.class", class)
             .with("remote", false)
-            .with("workspace.trusted", false)
+            .with("workspace.trusted", self.workspace_trusted)
             .with("os", "macos")
     }
 

@@ -1,7 +1,7 @@
 use super::*;
 
 impl App {
-    fn configured_language_server(&self) -> Option<LanguageServerInvocation> {
+    pub(super) fn configured_language_server(&self) -> Option<LanguageServerInvocation> {
         #[cfg(feature = "benchmarking")]
         if let Some(server) = &self.benchmark_lsp_server {
             return Some(server.clone());
@@ -15,6 +15,15 @@ impl App {
 
     pub(super) fn schedule_workspace_lsp_start(&mut self) {
         self.begin_lsp_start();
+    }
+
+    pub(super) fn trust_workspace(&mut self) -> Result<()> {
+        if self.workspace_trusted {
+            return self.set_message("workspace is already trusted for this session".to_owned());
+        }
+        self.workspace_trusted = true;
+        self.begin_lsp_start();
+        self.set_message("workspace trusted for this session; project tools and extensions enabled".to_owned())
     }
 
     pub(super) fn begin_lsp_start(&mut self) {
@@ -58,9 +67,12 @@ impl App {
             let language_id = server.language_id.clone().into_boxed_str();
             let server_state = server.clone();
             let root_state = root.clone();
-            let environment = env::vars().map(|(name, value)| (name.into_boxed_str(), value.into_boxed_str())).collect::<BTreeMap<_, _>>();
+            let environment = lsp_environment();
+            let cancellation = self.lsp_worker.cancellation();
             match self.lsp_worker.try_submit(move || {
-                let result = connect_lsp(server_state, path, root_state, document_id, revision, text, environment).map_err(|error| error.to_string());
+                let result =
+                    connect_lsp(LspConnectRequest { server: server_state, path, root: root_state, document_id, revision, text, environment, cancellation })
+                        .map_err(|error| error.to_string());
                 Box::new(move |app: &mut App| app.finish_lsp_start(result)) as LspCompletion
             }) {
                 Ok(receiver) => {
@@ -210,8 +222,17 @@ impl App {
         })?;
         let path = self.active.document.presentation_path().ok_or_else(|| anyhow!("LSP action needs a named buffer"))?.to_path_buf();
         let root = self.lsp_root();
-        let environment = env::vars().map(|(name, value)| (name.into_boxed_str(), value.into_boxed_str())).collect();
-        connect_lsp(server, path, root, self.active.document_id, self.active.editor.revision(), self.active.editor.contents(), environment)
+        let environment = lsp_environment();
+        connect_lsp(LspConnectRequest {
+            server,
+            path,
+            root,
+            document_id: self.active.document_id,
+            revision: self.active.editor.revision(),
+            text: self.active.editor.contents(),
+            environment,
+            cancellation: self.lsp_worker.cancellation(),
+        })
     }
 
     pub(super) fn active_lsp_client(&mut self) -> Result<(&mut LspClient, &str)> {
@@ -532,7 +553,15 @@ impl App {
     }
 }
 
-fn connect_lsp(
+fn lsp_environment() -> BTreeMap<Box<str>, Box<str>> {
+    sanitized_lsp_environment(env::vars())
+}
+
+pub(super) fn sanitized_lsp_environment(inherited: impl IntoIterator<Item = (String, String)>) -> BTreeMap<Box<str>, Box<str>> {
+    sanitized_environment(inherited).into_iter().map(|(name, value)| (name.into_boxed_str(), value.into_boxed_str())).collect()
+}
+
+struct LspConnectRequest {
     server: LanguageServerInvocation,
     path: PathBuf,
     root: PathBuf,
@@ -540,8 +569,12 @@ fn connect_lsp(
     revision: DocumentRevision,
     text: String,
     environment: BTreeMap<Box<str>, Box<str>>,
-) -> Result<PersistentLsp> {
-    let (client, uri, capabilities) = spawn_lsp_client(&server, &path, &root, revision, &text, environment)?;
+    cancellation: Arc<AtomicBool>,
+}
+
+fn connect_lsp(request: LspConnectRequest) -> Result<PersistentLsp> {
+    let LspConnectRequest { server, path, root, document_id, revision, text, environment, cancellation } = request;
+    let (client, uri, capabilities) = spawn_lsp_client_cancellable(&server, &path, &root, revision, &text, environment, cancellation)?;
     let open_documents = BTreeMap::from([(document_id, LspOpenDocument { uri: uri.clone(), revision })]);
     Ok(PersistentLsp {
         document_id,

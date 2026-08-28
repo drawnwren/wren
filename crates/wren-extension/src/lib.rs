@@ -429,19 +429,15 @@ impl DecorationProvider for WasmExtensionHost {
             let function = runtime.decoration_count;
             function.call(&mut runtime.store, (visible_count,)).map(|(count,)| count).map_err(runtime_error)
         })?;
-        let decorations = request
-            .visible
-            .iter()
-            .cycle()
-            .take(count as usize)
-            .cloned()
-            .map(|range| Decoration { range, class: "spike.decoration".into() })
-            .collect::<Vec<_>>();
-        let bytes = decorations.iter().fold(0_usize, |total, decoration| total.saturating_add(decoration.class.len() + 16));
-        if bytes > self.inner.policy.max_result_bytes {
+        if request.visible.is_empty() {
+            return Ok(Vec::new());
+        }
+        const RESULT_BYTES_PER_DECORATION: usize = 16 + "spike.decoration".len();
+        let count = count as usize;
+        if count > self.inner.policy.max_result_bytes / RESULT_BYTES_PER_DECORATION {
             return Err(ExtensionError::ResultQuota { limit: self.inner.policy.max_result_bytes });
         }
-        Ok(decorations)
+        Ok(request.visible.iter().cycle().take(count).cloned().map(|range| Decoration { range, class: "spike.decoration".into() }).collect())
     }
 }
 
@@ -851,6 +847,22 @@ grants = ["document-read-snapshot"]
         let host = host(policy);
         let stream = host.complete(completion(5)).expect("stream");
         assert!(matches!(stream.recv_timeout(Duration::from_secs(2)), Err(ExtensionError::ResultQuota { limit: 1 })));
+    }
+
+    #[test]
+    fn decoration_quota_rejects_hostile_counts_before_allocation() {
+        let hostile = SPIKE_COMPONENT.replace(
+            "        (func (export \"decoration-count\") (param i32) (result i32)\n            local.get 0\n            i32.const 2\n            i32.rem_u\n            i32.const 1\n            i32.add)",
+            "        (func (export \"decoration-count\") (param i32) (result i32)\n            i32.const -1)",
+        );
+        let policy = ExtensionResourcePolicy { max_result_bytes: 1024, ..ExtensionResourcePolicy::default() };
+        let host = WasmExtensionHost::from_component_bytes(HostPlacement::Client, policy, hostile.as_bytes()).expect("hostile component host");
+        let result = host.decorate(&DecorationRequest {
+            document_id: DocumentId::new(1),
+            document_revision: DocumentRevision::new(2),
+            visible: std::iter::once(0..8).collect(),
+        });
+        assert!(matches!(result, Err(ExtensionError::ResultQuota { limit: 1024 })));
     }
 
     #[test]

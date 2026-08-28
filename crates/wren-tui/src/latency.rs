@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use wren_presenter::{PresentationObserver, Presenter};
 use wren_term::{KernelTerminalWriteProbe, KernelTerminalWriter, TerminaBackend, TerminalBackend, TerminalError, TerminalInput, TerminalKey, TerminalKeyCode};
 use wren_types::Modifiers;
-use wren_view::{AgentSidebarLineKind, CatppuccinColor, CellColor, DesiredGrid, TerminalUpdate, ViewportLayout, diff_into};
-use wren_workflow::{AcpClient, AcpEvent};
+use wren_view::{CatppuccinColor, Cell as ViewCell, CellColor, CellRow, CellStyle, DesiredGrid, TerminalUpdate, ViewportLayout, diff_into};
+use wren_workflow::{AcpClient, AcpEvent, AcpLocation};
 
 use super::{
-    AgentInputPrefix, AgentReplayStepKind, AgentSessionState, App, BufferDecorations, InputFocus, LanguageServerInvocation, LocalDocument, QuickfixEntry,
-    SearchDirection, Severity, StartupScreen, desired_frame, poll_app_work, poll_app_work_before_frame,
+    AgentInputPrefix, AgentRenderedFrame, AgentReplayMetadata, AgentSessionState, App, BufferDecorations, InputFocus, LanguageServerInvocation, LocalDocument,
+    OmpAcpObserver, QuickfixEntry, SearchDirection, Severity, StartupScreen, desired_frame, poll_app_work, poll_app_work_before_frame,
 };
 
 const WIDTH: usize = 120;
@@ -104,6 +104,7 @@ pub struct AgentPerformanceReport {
     pub transcript_lines_per_agent: usize,
     pub replay_steps_per_agent: usize,
     pub acp_handle_start_nanos: u64,
+    pub acp_observer_start_nanos: u64,
     pub acp_initialize_nanos: u64,
     pub acp_list_ready_nanos: u64,
     pub samples: Vec<AgentPerformanceSample>,
@@ -325,6 +326,10 @@ pub fn run_tiling_performance_probe(iterations: u64) -> Result<TilingPerformance
 pub fn run_agent_performance_probe(iterations: u64, acp_program: &Path, acp_arguments: Vec<Box<str>>) -> Result<AgentPerformanceReport> {
     let iterations = iterations.max(1);
     let directory = tempfile::tempdir().context("agent performance workspace")?;
+    let observer_clock = Instant::now();
+    let observer = OmpAcpObserver::start().context("start benchmark OMP ACP observer")?;
+    let acp_observer_start_nanos = elapsed_nanos(observer_clock);
+    drop(observer);
     let startup_clock = Instant::now();
     let client = AcpClient::start(acp_program, acp_arguments, directory.path()).context("start benchmark ACP host")?;
     let acp_handle_start_nanos = elapsed_nanos(startup_clock);
@@ -348,45 +353,33 @@ pub fn run_agent_performance_probe(iterations: u64, acp_program: &Path, acp_argu
     let acp_list_ready_nanos = acp_list_ready_nanos.context("benchmark ACP session list timed out")?;
 
     const LIVE_AGENTS: usize = 6;
-    const TRANSCRIPT_LINES: usize = 4096;
-    const REPLAY_STEPS: usize = 512;
+    const REPLAY_FRAMES: usize = 256;
     let (document, opened) = LocalDocument::unnamed();
     let mut app = App::from_opened(document, opened, None, None).context("open benchmark agent app")?;
     app.viewport_rows = HEIGHT;
     app.viewport_columns = WIDTH;
     app.agent_sidebar_visible = true;
-    app.agent_terminal_mode = false;
     app.input_focus = InputFocus::Agent(AgentInputPrefix::None);
     for index in 0..LIVE_AGENTS {
         let mut session = AgentSessionState::new(format!("benchmark-{index}").into(), format!("A{}", index + 1), serde_json::Value::Null);
-        for line in 0..TRANSCRIPT_LINES {
-            let kind = match line % 4 {
-                0 => AgentSidebarLineKind::User,
-                1 | 2 => AgentSidebarLineKind::Agent,
-                _ => AgentSidebarLineKind::Tool,
+        session.rendered_replay.recording = true;
+        for step in 0..REPLAY_FRAMES {
+            let text = format!("OMP rendered agent {index} frame {step}");
+            let row = CellRow {
+                cells: text.chars().map(|character| ViewCell { grapheme: character.to_string().into(), width: 1, style: CellStyle::default() }).collect(),
             };
-            session.append(kind, &format!("bounded transcript line {line}: src/module_{index}.rs\n"));
+            session.rendered_replay.capture(AgentRenderedFrame {
+                rows: vec![row],
+                cursor: (step % 32, 0),
+                bytes: text.len(),
+                acp: Some(AgentReplayMetadata {
+                    actor: if index.is_multiple_of(2) { "main".into() } else { format!("subagent:{index}").into() },
+                    activity: format!("edit · benchmark frame {step}").into(),
+                    location: Some(AcpLocation { path: Path::new("crates/wren-tui/src/app/agent.rs").to_path_buf(), line: None }),
+                }),
+            });
         }
-        session.replay.begin(&format!("benchmark latest prompt for agent {index}"), None);
-        for step in 0..(REPLAY_STEPS / 2) {
-            session.replay.append_message(
-                AgentReplayStepKind::Reasoning,
-                Some(format!("reason-{index}-{step}").into()),
-                "Reasoning",
-                &format!("preserve semantic ownership before change {step}"),
-            );
-            session.replay.upsert_tool(
-                format!("edit-{index}-{step}").into(),
-                Some("Edit benchmark source"),
-                Some("edit"),
-                Some("completed".into()),
-                &format!("changed src/module_{index}.rs\n@@ -{step},1 +{step},1 @@\n-old\n+new"),
-                None,
-            );
-        }
-        if index % 2 == 0 {
-            session.replay.cursor = session.replay.steps.len().checked_sub(1);
-        }
+        session.rendered_replay.cursor = session.rendered_replay.frames.len().checked_sub(1);
         app.agent_hub.sessions.push(session);
     }
     app.agent_hub.active = Some(0);
@@ -396,9 +389,13 @@ pub fn run_agent_performance_probe(iterations: u64, acp_program: &Path, acp_argu
     let _ = std::hint::black_box(desired_frame(&mut layout, &app));
 
     let mut samples = Vec::with_capacity(usize::try_from(iterations).unwrap_or(usize::MAX).min(1_000_000));
-    for _ in 0..iterations {
+    for iteration in 0..iterations {
         let started = Instant::now();
-        app.handle_input(terminal_key(TerminalKeyCode::Tab, false))?;
+        app.handle_input(terminal_key(TerminalKeyCode::Char('w'), true))?;
+        app.handle_input(character('n'))?;
+        app.handle_input(terminal_key(TerminalKeyCode::Char('w'), true))?;
+        let replay_key = if (iteration / u64::try_from(LIVE_AGENTS).unwrap_or(1)).is_multiple_of(2) { 'b' } else { 'e' };
+        app.handle_input(character(replay_key))?;
         let input_nanos = elapsed_nanos(started);
         let frame_started = Instant::now();
         let _ = std::hint::black_box(desired_frame(&mut layout, &app));
@@ -407,12 +404,13 @@ pub fn run_agent_performance_probe(iterations: u64, acp_program: &Path, acp_argu
     }
     Ok(AgentPerformanceReport {
         schema: 1,
-        workload: "native_multi_agent_acp_start_switch_transcript_and_latest_turn_replay_render".into(),
+        workload: "omp_rendered_multi_agent_acp_start_observed_subagent_switch_and_latest_turn_frame_replay".into(),
         requested_iterations: iterations,
         live_agents: LIVE_AGENTS,
-        transcript_lines_per_agent: TRANSCRIPT_LINES,
-        replay_steps_per_agent: REPLAY_STEPS,
+        transcript_lines_per_agent: 0,
+        replay_steps_per_agent: REPLAY_FRAMES,
         acp_handle_start_nanos,
+        acp_observer_start_nanos,
         acp_initialize_nanos,
         acp_list_ready_nanos,
         samples,

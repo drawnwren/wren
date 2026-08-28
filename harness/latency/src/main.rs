@@ -604,6 +604,7 @@ impl GateResults {
             acp_start: production.report.acp_start_nanos < ACP_START_MAX_GATE_NANOS
                 && production.report.acp_ready_nanos < ACP_START_MAX_GATE_NANOS
                 && production.report.acp_list_ready_nanos < ACP_START_MAX_GATE_NANOS
+                && agent.report.acp_observer_start_nanos < ACP_START_MAX_GATE_NANOS
                 && agent.report.acp_initialize_nanos < ACP_START_MAX_GATE_NANOS
                 && agent.report.acp_list_ready_nanos < ACP_START_MAX_GATE_NANOS,
             agent_switch: LatencyGate::measure(&agent.total, AGENT_SWITCH_P99_GATE_NANOS, AGENT_SWITCH_MAX_GATE_NANOS),
@@ -628,7 +629,7 @@ impl GateResults {
         self.aggregate_realtime.passed() && self.realtime_cases.passed()
     }
 
-    const fn passed(&self) -> bool {
+    const fn software_passed(&self) -> bool {
         self.large_file_open
             && self.large_file_first_frame
             && self.large_file_open_to_terminal
@@ -641,7 +642,10 @@ impl GateResults {
             && self.task_yield.passed()
             && self.terminal_write
             && self.production_terminal_write
-            && self.hardware_key_to_photon
+    }
+
+    const fn passed(&self, require_hardware_key_to_photon: bool) -> bool {
+        self.software_passed() && (!require_hardware_key_to_photon || self.hardware_key_to_photon)
     }
 
     fn enforce(&self) -> Result<()> {
@@ -831,7 +835,8 @@ fn report(inputs: ReportInputs<'_>) -> Value {
         "iterations": arguments.iterations,
         "cpu_requested": arguments.cpu,
         "cpu_pinned": pinned,
-        "passed": gates.passed(),
+        "software_passed": gates.software_passed(),
+        "passed": gates.passed(arguments.gate),
         "physical_input_to_transaction_commit": distribution(&realtime.commit),
         "frame_snapshot_materialization": {
             "observed_maximum_nanos": realtime.frame_snapshot.maximum(),
@@ -853,6 +858,7 @@ fn report(inputs: ReportInputs<'_>) -> Value {
                 "coverage": "bounded_worker_process_spawn_acp_v1_initialize_and_session_list",
                 "maximum_gate_nanos": ACP_START_MAX_GATE_NANOS,
                 "handle_returned_nanos": agent.report.acp_handle_start_nanos,
+                "interactive_observer_ready_nanos": agent.report.acp_observer_start_nanos,
                 "initialized_nanos": agent.report.acp_initialize_nanos,
                 "session_list_ready_nanos": agent.report.acp_list_ready_nanos,
                 "passed": gates.acp_start,

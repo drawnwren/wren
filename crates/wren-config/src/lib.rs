@@ -1,8 +1,6 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use thiserror::Error;
@@ -222,7 +220,6 @@ pub fn executable_hash(config: &Config) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-#[cfg(test)]
 #[must_use]
 pub fn sanitized_environment(inherited: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, String> {
     let exact: BTreeSet<&str> = ["HOME", "PATH", "LANG", "TERM", "TMPDIR", "USER", "SHELL"].into_iter().collect();

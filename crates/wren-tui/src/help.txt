@@ -37,11 +37,15 @@ INSERT COMPLETION:
     Ctrl-B/F              scroll completion documentation
 
 AGENT HUB:
-    Enter / Shift-Enter   send / newline    Tab / Ctrl-P switch agent
-    Ctrl-N / Ctrl-R       new / resume      Ctrl-C       cancel active
-    Ctrl-B / Ctrl-E       replay back / forward-to-live (per agent)
-    Ctrl-F / Ctrl-O       follow / source   Ctrl-A       acknowledge done
-    Ctrl-T                OMP auth terminal Ctrl-W a     return to agent hub
+    OMP owns pane rendering, editing, permissions, and prompt keys; wheel scrolls output
+    ACP observes the same live OMP process, including subagent/tool activity and paths
+    Session strip          [● A1] ✓ A2* — every OMP PTY stays live; click to switch
+    Ctrl-W n / p          next / previous OMP agent
+    Ctrl-W c / r          new / resume OMP agent
+    Ctrl-W a              acknowledge the selected agent's completion
+    Ctrl-W b / e          rendered replay back / forward-to-live (per agent)
+    Ctrl-W h / l / q      focus editor (h/l) / hide pane
+    Ctrl-\\ Ctrl-N        return to editor while leaving OMP attached
 
 EX COMMANDS:
     :w [FILE]   :q[!]   :wq   :x       save and quit
@@ -57,6 +61,7 @@ EX COMMANDS:
     :format PROGRAM [ARGS]              revision-safe formatter
     :Git                                 lazygit diff/status interface
     :Git ARGS    :Gwrite  :Gdiffsplit   direct and native Git commands
+    :Trust                               trust workspace tools for this session
     :Codex / :AvanteChat / :AvanteAsk   open/send through the OMP agent hub
 
 Unsaved edits use a checksummed recovery WAL; undo history and oldfiles persist.

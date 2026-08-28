@@ -20,7 +20,7 @@ ALLOWED_INTERNAL = {
     "wren-grammar": {"wren-types"},
     "wren-config": {"wren-types", "wren-grammar"},
     "wren-provider": {"wren-types"},
-    "wren-workflow": {"wren-types", "wren-position"},
+    "wren-workflow": {"wren-types", "wren-position", "wren-scheduling"},
     "wren-remote": {"wren-types", "wren-proto"},
     "wren-engine": {"wren-types", "wren-text", "wren-position", "wren-grammar"},
     "wren-command": {"wren-types", "wren-scheduling"},

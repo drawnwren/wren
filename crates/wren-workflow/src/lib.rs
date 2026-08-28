@@ -12,7 +12,11 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -178,9 +182,13 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> io::Result<(Vec<u8>, boo
 }
 
 fn signal_process_group(child: &mut std::process::Child, force: bool) -> io::Result<()> {
+    signal_process_group_id(child.id(), force)
+}
+
+fn signal_process_group_id(process_group: u32, force: bool) -> io::Result<()> {
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
-    let process_group = i32::try_from(child.id()).map(Pid::from_raw).map_err(|_| io::Error::other("task process ID exceeds platform range"))?;
+    let process_group = i32::try_from(process_group).map(Pid::from_raw).map_err(|_| io::Error::other("task process ID exceeds platform range"))?;
     let signal = if force { Signal::SIGKILL } else { Signal::SIGTERM };
     match killpg(process_group, signal) {
         Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
@@ -190,6 +198,8 @@ fn signal_process_group(child: &mut std::process::Child, force: bool) -> io::Res
 
 /// Live PTY session. Output is drained continuously on a background thread,
 /// then applied to the vt100 surface only when the client polls it.
+const PTY_SCROLLBACK_ROWS: usize = 1_000;
+
 pub struct PtySession {
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Box<dyn Write + Send>,
@@ -203,10 +213,28 @@ pub struct PtySession {
 
 impl PtySession {
     pub fn spawn_in(program: &str, arguments: &[&str], rows: u16, columns: u16, directory: &Path) -> Result<Self, WorkflowError> {
-        Self::spawn_with_directory(program, arguments, rows, columns, Some(directory))
+        Self::spawn_with_directory(program, arguments, rows, columns, Some(directory), None)
     }
 
-    fn spawn_with_directory(program: &str, arguments: &[&str], rows: u16, columns: u16, directory: Option<&Path>) -> Result<Self, WorkflowError> {
+    pub fn spawn_in_with_environment(
+        program: &str,
+        arguments: &[&str],
+        rows: u16,
+        columns: u16,
+        directory: &Path,
+        environment: &BTreeMap<Box<str>, Box<str>>,
+    ) -> Result<Self, WorkflowError> {
+        Self::spawn_with_directory(program, arguments, rows, columns, Some(directory), Some(environment))
+    }
+
+    fn spawn_with_directory(
+        program: &str,
+        arguments: &[&str],
+        rows: u16,
+        columns: u16,
+        directory: Option<&Path>,
+        environment: Option<&BTreeMap<Box<str>, Box<str>>>,
+    ) -> Result<Self, WorkflowError> {
         let pair = native_pty_system()
             .openpty(PtySize { rows, cols: columns, pixel_width: 0, pixel_height: 0 })
             .map_err(|error| WorkflowError::Pty(format!("open failed: {error}")))?;
@@ -214,6 +242,11 @@ impl PtySession {
         command.args(arguments);
         if std::env::var_os("TERM").is_none() {
             command.env("TERM", "xterm-256color");
+        }
+        if let Some(environment) = environment {
+            for (name, value) in environment {
+                command.env(name.as_ref(), value.as_ref());
+            }
         }
         if let Some(directory) = directory {
             command.cwd(directory);
@@ -239,7 +272,7 @@ impl PtySession {
             writer,
             child,
             output,
-            terminal: vt100::Parser::new(rows, columns, 0),
+            terminal: vt100::Parser::new(rows, columns, PTY_SCROLLBACK_ROWS),
             bytes_read: 0,
             pending_exit_code: None,
             exit_code: None,
@@ -250,6 +283,21 @@ impl PtySession {
         self.writer.write_all(bytes)?;
         self.writer.flush()?;
         Ok(())
+    }
+    /// Moves the rendered terminal viewport through retained primary-screen
+    /// history. Negative lines scroll toward older output; positive lines
+    /// return toward the live screen.
+    pub fn scroll_viewport(&mut self, lines: isize) -> bool {
+        let current = self.terminal.screen().scrollback();
+        let requested = if lines.is_negative() { current.saturating_add(lines.unsigned_abs()) } else { current.saturating_sub(lines.unsigned_abs()) };
+        self.terminal.screen_mut().set_scrollback(requested);
+        self.terminal.screen().scrollback() != current
+    }
+
+    pub fn return_viewport_to_live(&mut self) -> bool {
+        let changed = self.terminal.screen().scrollback() != 0;
+        self.terminal.screen_mut().set_scrollback(0);
+        changed
     }
 
     pub fn resize(&mut self, rows: u16, columns: u16) -> Result<(), WorkflowError> {
@@ -349,10 +397,51 @@ struct FramedProcess {
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
     max_frame_bytes: usize,
+    cancellation: Option<ProcessCancellation>,
+}
+
+struct ProcessCancellation {
+    stopped: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl ProcessCancellation {
+    fn start(process_group: u32, cancelled: Arc<AtomicBool>) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let thread_stopped = Arc::clone(&stopped);
+        let join = thread::spawn(move || {
+            while !thread_stopped.load(Ordering::Acquire) {
+                if cancelled.load(Ordering::Acquire) {
+                    let _ = signal_process_group_id(process_group, true);
+                    return;
+                }
+                thread::park_timeout(Duration::from_millis(2));
+            }
+        });
+        Self { stopped, join: Some(join) }
+    }
+
+    fn stop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            join.thread().unpark();
+            let _ = join.join();
+        }
+    }
 }
 
 impl FramedProcess {
     fn spawn(spec: &TaskSpec, trusted: bool, protocol: &str, limit: usize) -> Result<Self, WorkflowError> {
+        Self::spawn_with_cancellation(spec, trusted, protocol, limit, None)
+    }
+
+    fn spawn_with_cancellation(
+        spec: &TaskSpec,
+        trusted: bool,
+        protocol: &str,
+        limit: usize,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, WorkflowError> {
         if !trusted {
             return Err(WorkflowError::UntrustedTask);
         }
@@ -366,7 +455,8 @@ impl FramedProcess {
                 let _ = read_bounded(stderr, 1024 * 1024);
             })?;
         }
-        Ok(Self { child, input: BufWriter::new(input), output: BufReader::new(output), max_frame_bytes: limit.max(1) })
+        let cancellation = cancelled.map(|cancelled| ProcessCancellation::start(child.id(), cancelled));
+        Ok(Self { child, input: BufWriter::new(input), output: BufReader::new(output), max_frame_bytes: limit.max(1), cancellation })
     }
 
     fn write_body(&mut self, body: &[u8], error: impl FnOnce(&'static str) -> WorkflowError) -> Result<(), WorkflowError> {
@@ -423,7 +513,7 @@ fn background_protocol_command(spec: &TaskSpec) -> Command {
         if nice.is_file() {
             let mut command = Command::new(nice);
             command
-                .args(["-n", "10"])
+                .args(["-n", "19"])
                 .arg(&spec.program)
                 .args(spec.arguments.iter().map(AsRef::<str>::as_ref))
                 .env_clear()
@@ -438,6 +528,9 @@ fn background_protocol_command(spec: &TaskSpec) -> Command {
 
 impl Drop for FramedProcess {
     fn drop(&mut self) {
+        if let Some(cancellation) = &mut self.cancellation {
+            cancellation.stop();
+        }
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = signal_process_group(&mut self.child, true);
             let _ = self.child.wait();
@@ -517,6 +610,10 @@ pub struct LspClient {
 impl LspClient {
     pub fn spawn(spec: &TaskSpec, trusted: bool, max_frame_bytes: usize) -> Result<Self, WorkflowError> {
         Ok(Self { process: FramedProcess::spawn(spec, trusted, "LSP", max_frame_bytes)?, next_request_id: 1 })
+    }
+
+    pub fn spawn_cancellable(spec: &TaskSpec, trusted: bool, max_frame_bytes: usize, cancelled: Arc<AtomicBool>) -> Result<Self, WorkflowError> {
+        Ok(Self { process: FramedProcess::spawn_with_cancellation(spec, trusted, "LSP", max_frame_bytes, Some(cancelled))?, next_request_id: 1 })
     }
 
     pub fn notify(&mut self, method: &str, parameters: serde_json::Value) -> Result<(), WorkflowError> {
@@ -995,6 +1092,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn live_pty_surface_scrolls_through_retained_output_and_returns_to_live() {
+        let script = "i=0; while [ \"$i\" -lt 20 ]; do printf 'line%02d\\r\\n' \"$i\"; i=$((i + 1)); done";
+        let mut session = PtySession::spawn_in("sh", &["-c", script], 4, 20, Path::new(".")).expect("scrollback PTY");
+        while session.exit_code().is_none() {
+            session.poll().expect("poll");
+        }
+        let live = session.surface().contents();
+        assert!(session.scroll_viewport(-3));
+        let older = session.surface().contents();
+        assert_ne!(older, live);
+        assert!(session.return_viewport_to_live());
+        assert_eq!(session.surface().contents(), live);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn live_pty_accepts_input_and_streams_a_resizable_surface() {
         let mut session = PtySession::spawn_in("sh", &["-c", "IFS= read -r line; printf 'got:%s' \"$line\""], 4, 20, Path::new(".")).expect("spawn live pty");
         session.resize(5, 30).expect("resize");
@@ -1084,6 +1197,23 @@ mod tests {
         let mut client = LspClient::spawn(&task("sh", vec!["-c".into(), script.into()], 1024), true, 1024).expect("spawn language server");
         let result = client.request("initialize", serde_json::json!({"capabilities": {}})).expect("LSP request");
         assert!(result.get("capabilities").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_lsp_client_kills_a_blocked_server_process_group() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let client_cancelled = Arc::clone(&cancelled);
+        let worker = thread::spawn(move || {
+            let mut client = LspClient::spawn_cancellable(&task("sh", vec!["-c".into(), "sleep 30".into()], 1024), true, 1024, client_cancelled)
+                .expect("spawn blocked language server");
+            client.request("initialize", serde_json::json!({"capabilities": {}}))
+        });
+        thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        cancelled.store(true, Ordering::Release);
+        assert!(worker.join().expect("join cancelled LSP request").is_err());
+        assert!(started.elapsed() < Duration::from_secs(1), "cancelling a blocked LSP request must bound editor shutdown");
     }
 
     #[test]

@@ -19,6 +19,7 @@ impl App {
         let (document, opened) = open_document(Some(path))?;
         let wal = document.presentation_path().map(LocalWal::for_document).transpose().context("locate recovery WAL")?;
         let mut app = Self::from_opened(document, opened, None, wal)?;
+        app.workspace_trusted = true;
         app.benchmark_lsp_server = Some(server);
         app.schedule_workspace_lsp_start();
         app.start_agent_protocol_in(acp_program, vec!["--internal-acp-host".into()]);
@@ -76,6 +77,7 @@ impl App {
             substitute_confirmation: None,
             save_conflict: None,
             message: messages.join("; "),
+            message_deadline: None,
             debug_messages: Vec::new(),
             status_overlays: RefCell::new(Vec::with_capacity(16)),
             search_decoration_cache: RefCell::new(Vec::with_capacity(16)),
@@ -127,11 +129,10 @@ impl App {
             format_disabled: BTreeSet::new(),
             breakpoints: BTreeMap::new(),
             root_workspace: root_workspace.clone(),
+            workspace_trusted: false,
             workspace_folders: vec![root_workspace],
             debug_ui_visible: false,
             agent_hub: AgentHub::default(),
-            agent_terminal: None,
-            agent_terminal_mode: false,
             agent_sidebar_visible: false,
             last_staged_patch: None,
             theme,
@@ -171,6 +172,8 @@ impl App {
         let source = "pub fn warm() { let value = 1; value }\n";
         let store = DefaultText::from_reader(Cursor::new(source.as_bytes())).context("create realtime preparation text store")?;
         let mut editor = Editor::new(store);
+        editor.set_search("value", SearchDirection::Forward)?;
+        std::hint::black_box(editor.search_match_ranges(0..source.len(), 16));
         let _ = editor.handle_key(KeyEvent::character('i'))?;
         if editor.handle_key(KeyEvent::character('x'))?.is_empty() {
             bail!("realtime preparation edit produced no transaction");
@@ -179,13 +182,31 @@ impl App {
         let _ = editor.handle_key(KeyEvent::plain(KeyCode::Escape))?;
         std::hint::black_box(editor.frame());
 
+        // Large path-backed buffers use a different production edit backend
+        // from ordinary buffers. Exercise that copy-on-write backend against
+        // a detached store so its first allocation and mapping work cannot
+        // land on the user's first inserted character.
+        if self.active.editor.text().is_mapped_piece_text() {
+            let mut mapped_editor = Editor::new(self.active.editor.text().clone());
+            mapped_editor.set_cursor(mapped_editor.document_end_byte());
+            let _ = mapped_editor.handle_key(KeyEvent::character('i'))?;
+            if mapped_editor.handle_key(KeyEvent::character('x'))?.is_empty() {
+                bail!("mapped realtime preparation edit produced no transaction");
+            }
+            let _ = mapped_editor.handle_key(KeyEvent::plain(KeyCode::Backspace))?;
+            let _ = mapped_editor.handle_key(KeyEvent::plain(KeyCode::Escape))?;
+            std::hint::black_box(mapped_editor.frame());
+        }
+
         // A boundary motion warms App dispatch without changing selections,
         // history, or durable state. Preserve the user-visible message.
         let cursor = self.active.editor.primary_cursor();
         let message = std::mem::take(&mut self.message);
+        let foreground_frame_pending = self.foreground_frame_pending;
         self.active.editor.set_cursor(0);
-        self.dispatch_key(KeyEvent::character('h'));
+        self.handle_input(TerminalInput::Key(TerminalKey::character('h')))?;
         self.active.editor.set_cursor(cursor);
+        self.foreground_frame_pending = foreground_frame_pending;
         self.set_message(message)
     }
 }

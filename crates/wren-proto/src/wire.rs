@@ -6,7 +6,7 @@ pub use wren_types::{
     AcceptedDocument, ClientMutation, DocumentFrontier, FileIdentity, MutationResult, Resume, ResumeResult, SaveRequest, Saved, SessionEvent,
 };
 
-pub const PROTOCOL_MAJOR: u32 = 3;
+pub const PROTOCOL_MAJOR: u32 = 4;
 pub const PROTOCOL_MINOR: u32 = 0;
 pub const PROTOCOL_VERSION: u32 = (PROTOCOL_MAJOR << 16) | PROTOCOL_MINOR;
 pub const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -67,7 +67,7 @@ pub mod envelope {
         Resume(Resume),
         ResumeResult(ResumeResult),
         SaveRequest(SaveRequest),
-        Saved(Saved),
+        SaveResult(SaveResult),
         OpenDocument(OpenDocument),
         DocumentOpened(DocumentOpened),
         RemoteCall(RemoteCall),
@@ -84,6 +84,12 @@ pub struct Hello {
 }
 
 pub type HelloAck = Hello;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveResult {
+    Saved(Saved),
+    Failed { message: Box<str> },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenDocument {

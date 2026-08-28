@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
 
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use thiserror::Error;
@@ -12,8 +13,7 @@ use wren_grammar::{
 use wren_position::LazyLinePositionIndex;
 use wren_text::{DefaultText, TextStore};
 use wren_types::{
-    Anchor, Bias, DocumentRevision, Edit, RealtimeEditBatch, SelRange, SelectionSet, Transaction, TransactionError, floor_char_boundary, merge_ranges,
-    ranges_overlap,
+    Anchor, Bias, DocumentRevision, Edit, RealtimeEditBatch, SelRange, SelectionSet, Transaction, TransactionError, floor_char_boundary, ranges_overlap,
 };
 
 use crate::{CaseOverride, EngineFrame, FrameText, VimPattern};
@@ -66,10 +66,96 @@ pub struct VisualSelection {
     pub linewise: bool,
 }
 
+/// A flat serialized transaction sequence backed by fixed-size chunks.
+///
+/// Insert mode can keep one undo group open for thousands of keystrokes. A
+/// contiguous `Vec` makes a capacity boundary copy the complete group on one
+/// physical-input turn; chunks bound that foreground allocation and copy cost.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TransactionLog {
+    chunks: Vec<Vec<Transaction>>,
+    len: usize,
+}
+
+impl TransactionLog {
+    const CHUNK_CAPACITY: usize = 32;
+
+    fn with_first_chunk() -> Self {
+        Self { chunks: vec![Vec::with_capacity(Self::CHUNK_CAPACITY)], len: 0 }
+    }
+
+    fn push(&mut self, transaction: Transaction) {
+        if self.chunks.last().is_none_or(|chunk| chunk.len() == Self::CHUNK_CAPACITY) {
+            self.chunks.push(Vec::with_capacity(Self::CHUNK_CAPACITY));
+        }
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.push(transaction);
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Transaction> {
+        let transaction = self.chunks.last_mut()?.pop()?;
+        self.len = self.len.saturating_sub(1);
+        if self.chunks.len() > 1 && self.chunks.last().is_some_and(Vec::is_empty) {
+            self.chunks.pop();
+        }
+        Some(transaction)
+    }
+
+    fn last(&self) -> Option<&Transaction> {
+        self.chunks.last().and_then(|chunk| chunk.last())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &Transaction> {
+        self.chunks.iter().flat_map(|chunk| chunk.iter())
+    }
+}
+
+impl Serialize for TransactionLog {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut sequence = serializer.serialize_seq(Some(self.len))?;
+        for transaction in self.iter() {
+            sequence.serialize_element(transaction)?;
+        }
+        sequence.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TransactionLog {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let transactions = Vec::<Transaction>::deserialize(deserializer)?;
+        let mut log = Self::default();
+        for transaction in transactions {
+            log.push(transaction);
+        }
+        Ok(log)
+    }
+}
+
+impl<'a> IntoIterator for &'a TransactionLog {
+    type Item = &'a Transaction;
+    type IntoIter = std::iter::Flatten<std::slice::Iter<'a, Vec<Transaction>>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.chunks.iter().flatten()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoGroup {
-    pub forward: Vec<Transaction>,
-    pub inverse: Vec<Transaction>,
+    pub forward: TransactionLog,
+    pub inverse: TransactionLog,
     before: SelectionSet,
     after: SelectionSet,
 }
@@ -83,7 +169,7 @@ pub struct DurableUndoState {
 
 impl UndoGroup {
     fn new(before: SelectionSet) -> Self {
-        Self { forward: Vec::with_capacity(8), inverse: Vec::with_capacity(8), before: before.clone(), after: before }
+        Self { forward: TransactionLog::with_first_chunk(), inverse: TransactionLog::with_first_chunk(), before: before.clone(), after: before }
     }
 
     fn is_empty(&self) -> bool {
@@ -156,7 +242,7 @@ impl EditorState {
 #[derive(Debug, Clone, Default)]
 struct SearchMatchCache {
     revision: Option<DocumentRevision>,
-    windows: BTreeMap<(usize, usize), CachedMatchWindow>,
+    windows: Vec<((usize, usize), CachedMatchWindow)>,
     #[cfg(test)]
     window_scans: usize,
 }
@@ -180,7 +266,8 @@ impl SearchState {
         let key = (byte_range.start, byte_range.end);
         let mut cache = self.cache.borrow_mut();
         cache.prepare_revision(revision);
-        if let Some(window) = cache.windows.get(&key)
+        if let Ok(index) = cache.windows.binary_search_by_key(&key, |(key, _)| *key)
+            && let Some((_, window)) = cache.windows.get(index)
             && (window.complete || window.ranges.len() >= limit)
         {
             return window.ranges.iter().take(limit).cloned().collect();
@@ -191,17 +278,21 @@ impl SearchState {
         let mut cache = self.cache.borrow_mut();
         cache.prepare_revision(revision);
         const MAX_CACHED_WINDOWS: usize = 32;
-        if cache.windows.len() >= MAX_CACHED_WINDOWS
-            && let Some(first) = cache.windows.keys().next().copied()
-        {
-            cache.windows.remove(&first);
-        }
         #[cfg(test)]
         {
             cache.window_scans += 1;
         }
         let ranges = window.ranges.iter().take(limit).cloned().collect();
-        cache.windows.insert(key, window);
+        match cache.windows.binary_search_by_key(&key, |(key, _)| *key) {
+            Ok(index) => cache.windows[index].1 = window,
+            Err(mut index) => {
+                if cache.windows.len() >= MAX_CACHED_WINDOWS {
+                    cache.windows.remove(0);
+                    index = cache.windows.binary_search_by_key(&key, |(key, _)| *key).unwrap_or_else(|index| index);
+                }
+                cache.windows.insert(index, (key, window));
+            }
+        }
         ranges
     }
 
@@ -213,7 +304,7 @@ impl SearchState {
         if cache.revision != Some(transaction.base_revision()) {
             return;
         }
-        let mut affected = transaction
+        let affected = transaction
             .edits()
             .iter()
             .filter_map(|edit| {
@@ -221,37 +312,39 @@ impl SearchState {
                 Some(expand_literal_context(text, range, context))
             })
             .collect::<Vec<_>>();
-        merge_ranges(&mut affected);
-        let mut windows = BTreeMap::new();
-        for ((start, end), cached) in std::mem::take(&mut cache.windows) {
-            let Ok(window) = transaction.map_range(start..end, Bias::Left, Bias::Right) else {
-                continue;
+        cache.windows.retain_mut(|((start, end), cached)| {
+            let Ok(window) = transaction.map_range(*start..*end, Bias::Left, Bias::Right) else {
+                return false;
             };
-            let impacts = affected.iter().filter_map(|range| intersect_ranges(range, &window)).collect::<Vec<_>>();
-            let mut mapped = cached
-                .ranges
-                .into_iter()
-                .filter(|range| {
-                    !transaction.edits().iter().any(|edit| {
-                        if edit.range.is_empty() { range.start < edit.range.start && edit.range.start < range.end } else { ranges_overlap(range, &edit.range) }
-                    })
-                })
-                .filter_map(|range| {
-                    let range = transaction.map_range(range, Bias::Left, Bias::Right).ok()?;
-                    (!range.is_empty()).then_some(range)
-                })
-                .collect::<Vec<_>>();
-            for impact in impacts {
+            cached.ranges.retain_mut(|range| {
+                if transaction.edits().iter().any(|edit| {
+                    if edit.range.is_empty() { range.start < edit.range.start && edit.range.start < range.end } else { ranges_overlap(range, &edit.range) }
+                }) {
+                    return false;
+                }
+                match transaction.map_range(range.clone(), Bias::Left, Bias::Right) {
+                    Ok(mapped) if !mapped.is_empty() => {
+                        *range = mapped;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            for impact in affected.iter().filter_map(|range| intersect_ranges(range, &window)) {
                 let source = text.slice(impact.clone());
-                mapped
+                cached
+                    .ranges
                     .extend(self.compiled.find_iter(&source).map(|found| impact.start.saturating_add(found.start())..impact.start.saturating_add(found.end())));
             }
-            mapped.sort_by_key(|range| (range.start, range.end));
-            mapped.dedup();
-            windows.insert((window.start, window.end), CachedMatchWindow { ranges: mapped, complete: cached.complete });
-        }
+            cached.ranges.sort_by_key(|range| (range.start, range.end));
+            cached.ranges.dedup();
+            *start = window.start;
+            *end = window.end;
+            true
+        });
+        cache.windows.sort_by_key(|(key, _)| *key);
+        cache.windows.dedup_by_key(|(key, _)| *key);
         cache.revision = Some(revision);
-        cache.windows = windows;
     }
 }
 
@@ -705,7 +798,12 @@ impl Editor {
 
     #[must_use]
     pub fn cursor_line_column(&self) -> (usize, usize) {
-        let cursor = self.primary_cursor().min(self.frame_text.len());
+        self.line_column_at(self.primary_cursor())
+    }
+
+    #[must_use]
+    pub fn line_column_at(&self, byte: usize) -> (usize, usize) {
+        let cursor = byte.min(self.frame_text.len());
         let line = self.frame_text.line_of_byte(cursor);
         let start = self.frame_text.byte_of_line(line);
         let column = self
@@ -3348,6 +3446,31 @@ mod tests {
         assert_eq!(restored.undo_tree_len(), 2);
         restored.handle_key(KeyEvent { code: KeyCode::Char('r'), modifiers: Modifiers::CONTROL }).expect("redo restored change");
         assert_eq!(restored.contents(), "Zbc");
+    }
+
+    #[test]
+    fn long_insert_undo_history_is_chunked_but_serializes_as_one_flat_sequence() {
+        let mut original = editor("");
+        feed(&mut original, "i");
+        for _ in 0..96 {
+            feed(&mut original, "x");
+        }
+        feed(&mut original, "\u{1b}");
+        let state = original.durable_undo_state();
+        assert!(state.undo[0].forward.chunks.len() >= 3);
+
+        let encoded = serde_json::to_value(&state).expect("serialize undo state");
+        let forward = encoded["undo"][0]["forward"].as_array().expect("flat forward transaction sequence");
+        assert_eq!(forward.len(), 96);
+        assert!(forward[0].is_object(), "the durable format must not expose storage chunks");
+
+        let decoded: DurableUndoState = serde_json::from_value(encoded).expect("deserialize undo state");
+        let mut restored = editor(&"x".repeat(96));
+        let mut editor_state = EditorState::default();
+        editor_state.set_undo(decoded);
+        restored.restore(editor_state).expect("restore chunked undo state");
+        feed(&mut restored, "u");
+        assert_eq!(restored.contents(), "");
     }
 
     #[test]

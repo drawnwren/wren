@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::{Mutex, MutexGuard};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use thiserror::Error;
 use wren_proto::{
     DEFAULT_MAX_FRAME_BYTES, Envelope, HelloAck, PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolError, TransportError, envelope, read_envelope, write_envelope,
@@ -186,8 +187,11 @@ impl SessionServer {
                 self.send_remote_reply(stream, request_id, reply, limit)
             }
             envelope::Payload::SaveRequest(request) => {
-                let saved = self.save_remote_document(&request)?;
-                self.write_payload(stream, request_id, envelope::Payload::Saved(saved), limit)
+                let result = match self.save_remote_document(&request) {
+                    Ok(saved) => wren_proto::SaveResult::Saved(saved),
+                    Err(error) => wren_proto::SaveResult::Failed { message: error.to_string().into_boxed_str() },
+                };
+                self.write_payload(stream, request_id, envelope::Payload::SaveResult(result), limit)
             }
             payload => Err(ServerError::UnexpectedPayload(format!("{payload:?}").into())),
         }
@@ -379,10 +383,11 @@ impl SessionServer {
 fn persist_bindings(workspace: &RemoteWorkspace) -> Result<(), ServerError> {
     let bytes = serde_json::to_vec(&workspace.paths)?;
     let temporary = workspace.bindings_path.with_extension("json.tmp");
-    let mut file = OpenOptions::new().create(true).truncate(true).write(true).open(&temporary)?;
+    let mut file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&temporary)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     fs::rename(&temporary, &workspace.bindings_path)?;
+    fs::set_permissions(&workspace.bindings_path, fs::Permissions::from_mode(0o600))?;
     if let Some(parent) = workspace.bindings_path.parent() {
         OpenOptions::new().read(true).open(parent)?.sync_all()?;
     }

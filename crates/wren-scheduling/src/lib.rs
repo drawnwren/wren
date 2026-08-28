@@ -65,6 +65,16 @@ pub fn mark_interactive() {
 /// Marks the calling thread as throughput-oriented background work.
 pub fn mark_background() {
     let _ = qos_threads::set_current_thread(qos_threads::Qos::Low);
+
+    #[cfg(target_vendor = "apple")]
+    {
+        // Install both scheduler priority and Foundation QoS explicitly. Some
+        // process and thread creation paths otherwise inherit the caller's
+        // interactive class long enough to interrupt the first foreground
+        // frame while providers are starting.
+        let _ = thread_priority::ThreadPriority::Min.set_for_current();
+        objc2_foundation::NSThread::currentThread().setQualityOfService(objc2_foundation::NSQualityOfService::Background);
+    }
 }
 
 /// Spawns owned work with its scheduling class installed before user code can

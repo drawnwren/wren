@@ -4,6 +4,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
+use wren_proto::DEFAULT_MAX_FRAME_BYTES;
 use wren_remote::{OpenSshSpec, RemoteOpened, RemoteWorkspaceClient};
 use wren_types::{
     ClientId, ClientMutation, ClientSequence, DocumentId, DocumentMutation, DocumentRevision, Edit, LeaseEpoch, MutationId, MutationResult, SaveRequest,
@@ -21,6 +22,7 @@ fn real_dual_stdio_agent_opens_mutates_saves_and_searches() {
 
     let spec = test_ssh_spec(temporary.path(), &workspace, &state);
     let mut client = RemoteWorkspaceClient::connect(&spec).expect("connect both lanes");
+    assert_eq!(client.negotiated_frame_limits(), (DEFAULT_MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES));
     let opened = assert_remote_open_semantics(&mut client);
     let session_sequence = submit_and_save(&mut client, &opened, &workspace);
     assert_search_and_resume(&mut client, &opened, session_sequence);
@@ -83,6 +85,14 @@ fn submit_and_save(client: &mut RemoteWorkspaceClient, opened: &RemoteOpened, wo
     let MutationResult::Durable { session_sequence, .. } = client.submit(&test_mutation()).expect("durable mutation") else {
         panic!("mutation was not durable");
     };
+    let failed = client.save(&SaveRequest {
+        document_id: DocumentId::new(9),
+        required_frontier: DocumentRevision::new(99),
+        expected_file_identity: opened.file_identity,
+        expected_content_hash: opened.content_hash,
+    });
+    assert!(matches!(failed, Err(wren_remote::RemoteError::Peer(_))));
+    client.heartbeat(40).expect("control lane survives an expected save failure");
     let saved = client
         .save(&SaveRequest {
             document_id: DocumentId::new(9),

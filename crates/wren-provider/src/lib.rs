@@ -1081,7 +1081,7 @@ fn background_process_command(program: &Path) -> Command {
     for nice in [Path::new("/usr/bin/nice"), Path::new("/bin/nice")] {
         if nice.is_file() {
             let mut command = Command::new(nice);
-            command.args(["-n", "10"]).arg(program);
+            command.args(["-n", "19"]).arg(program);
             return command;
         }
     }

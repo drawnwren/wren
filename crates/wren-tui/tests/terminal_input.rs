@@ -19,9 +19,18 @@ fn editor_session(contents: &str) -> (TempDir, NamedTempFile, PtySession) {
     let state_variable = format!("XDG_STATE_HOME={}/state", home.path().display());
     let data_variable = format!("XDG_DATA_HOME={}/data", home.path().display());
     let config_variable = format!("XDG_CONFIG_HOME={}/config", home.path().display());
+    let path_variable = "PATH=/usr/bin:/bin";
     let session = PtySession::spawn_in(
         "env",
-        &[home_variable.as_str(), state_variable.as_str(), data_variable.as_str(), config_variable.as_str(), env!("CARGO_BIN_EXE_wren"), path.as_str()],
+        &[
+            home_variable.as_str(),
+            state_variable.as_str(),
+            data_variable.as_str(),
+            config_variable.as_str(),
+            path_variable,
+            env!("CARGO_BIN_EXE_wren"),
+            path.as_str(),
+        ],
         24,
         80,
         Path::new("."),
@@ -36,9 +45,18 @@ fn spawn_editor(home: &Path, path: &Path, rows: u16, columns: u16) -> PtySession
     let state_variable = format!("XDG_STATE_HOME={}/state", home.display());
     let data_variable = format!("XDG_DATA_HOME={}/data", home.display());
     let config_variable = format!("XDG_CONFIG_HOME={}/config", home.display());
+    let path_variable = "PATH=/usr/bin:/bin";
     PtySession::spawn_in(
         "env",
-        &[home_variable.as_str(), state_variable.as_str(), data_variable.as_str(), config_variable.as_str(), env!("CARGO_BIN_EXE_wren"), path.as_str()],
+        &[
+            home_variable.as_str(),
+            state_variable.as_str(),
+            data_variable.as_str(),
+            config_variable.as_str(),
+            path_variable,
+            env!("CARGO_BIN_EXE_wren"),
+            path.as_str(),
+        ],
         rows,
         columns,
         Path::new("."),
@@ -66,7 +84,7 @@ fn quit_without_saving(session: &mut PtySession) {
         session.poll().expect("poll Wren exit");
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(session.exit_code(), Some(0));
+    assert_eq!(session.exit_code(), Some(0), "Wren did not exit after :q!; bytes read: {}; screen:\n{}", session.bytes_read(), session.surface().contents());
 }
 
 #[cfg(unix)]
@@ -171,6 +189,21 @@ fn real_terminal_unnamedplus_paste_reads_osc52() {
 }
 
 #[test]
+fn real_terminal_oversized_line_number_marquees_without_input() {
+    let home = tempfile::tempdir().expect("isolated Wren home");
+    let source = home.path().join("line-numbers.rs");
+    std::fs::write(&source, format!("{}target", "x\n".repeat(99))).expect("write line-number fixture");
+    let mut session = spawn_editor(home.path(), &source, 24, 80);
+    wait_for_screen(&mut session, "initial Normal mode", |screen| screen.contains("NORMAL"));
+
+    session.send_input(b"G").expect("navigate to line one hundred");
+    wait_for_screen(&mut session, "left edge of line-number marquee", |screen| screen.lines().any(|line| line.starts_with("10 target")));
+    wait_for_screen(&mut session, "right edge of line-number marquee", |screen| screen.lines().any(|line| line.starts_with("00 target")));
+
+    quit_without_saving(&mut session);
+}
+
+#[test]
 fn real_terminal_large_rust_file_opens_navigates_and_edits_responsively() {
     let home = tempfile::tempdir().expect("isolated Wren home");
     let source = home.path().join("large.rs");
@@ -192,7 +225,9 @@ fn real_terminal_large_rust_file_opens_navigates_and_edits_responsively() {
 
     let edit_at = Instant::now();
     session.send_input(b"iX\x1b").expect("edit the large Rust final line");
-    wait_for_screen(&mut session, "large Rust edited final line", |screen| screen.contains("[+]") && screen.lines().any(|line| line.starts_with("01 X")));
+    wait_for_screen(&mut session, "large Rust edited final line", |screen| {
+        screen.contains("[+]") && screen.lines().any(|line| line.chars().nth(3) == Some('X'))
+    });
     let edit_elapsed = edit_at.elapsed();
     assert!(edit_elapsed < Duration::from_millis(250), "large Rust executable edit took {edit_elapsed:?}");
 

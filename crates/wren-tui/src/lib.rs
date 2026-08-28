@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::ops::Range;
@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use wren_client_state::{ClientViewStateStore, DurableClientState};
 use wren_command::{CancellationToken, TaskContext, TaskFailure, TaskRunner};
-use wren_config::{CommandRegistry, WorkspaceTrust, executable_hash, parse_and_validate};
+use wren_config::{CommandRegistry, WorkspaceTrust, executable_hash, parse_and_validate, sanitized_environment};
 use wren_engine::{
     CaseOverride, DurableUndoState, Editor, EditorState, EngineError, FrameText, Mode, SearchDirection, TransactionBatch, VimPattern, VimReplacement,
     resolve_previous_replacement,
@@ -54,15 +54,14 @@ use wren_types::{
 #[cfg(test)]
 use wren_view::CatppuccinPalette;
 use wren_view::{
-    AceJumpOverlay, AceJumpTarget, AgentSidebar, AgentSidebarLine, AgentSidebarLineKind, AgentSidebarStatus, AgentSidebarTab, CatppuccinColor,
-    CatppuccinFlavor, Cell as ViewCell, CellColor, CellRow, CellStyle, ClientViewModel, CompletionOverlay, DebugOverlay, DebugPanel, DecorationSpan,
-    DesiredGrid, EditorTheme, LineDecoration, MenuOverlayRow, PickerOverlay, RgbColor, SharedDecorations, SplitAxis, StatusOverlay, StatusSegment,
-    TerminalSidebar, TextPopup, ViewportLayout, WindowDirection,
+    AceJumpOverlay, AceJumpTarget, CatppuccinColor, CatppuccinFlavor, Cell as ViewCell, CellColor, CellRow, CellStyle, ClientViewModel, CompletionOverlay,
+    DebugOverlay, DebugPanel, DecorationSpan, DesiredGrid, EditorTheme, LineDecoration, MenuOverlayRow, PickerOverlay, RgbColor, SharedDecorations, SplitAxis,
+    StatusOverlay, StatusSegment, TerminalSessionStatus, TerminalSessionTab, TerminalSidebar, TextPopup, ViewportLayout, WindowDirection,
+    terminal_session_tab_at,
 };
 use wren_workflow::{
-    AcpClient, AcpClientRequest, AcpEvent, AcpInitialize, AcpLocation, AcpSessionInfo, AcpSessionUpdate, AcpToolEvidence, GitHunk, LspClient, LspPosition,
-    LspTextEdit, PtySession, TaskSpec as WorkflowTaskSpec, TaskSupervisor, TerminalColor, WorkflowError, git_hunks, lower_lsp_text_edits,
-    run_formatter_until_cancelled,
+    AcpClient, AcpClientRequest, AcpEvent, AcpInitialize, AcpLocation, AcpSessionInfo, AcpSessionUpdate, GitHunk, LspClient, LspPosition, LspTextEdit,
+    PtySession, TaskSpec as WorkflowTaskSpec, TaskSupervisor, TerminalColor, WorkflowError, git_hunks, lower_lsp_text_edits, run_formatter_until_cancelled,
 };
 
 mod provider_worker;
@@ -85,6 +84,9 @@ use persistence::*;
 
 mod startup;
 use startup::{ANIMATION_FRAME_PERIOD as STARTUP_ANIMATION_FRAME_PERIOD, StartupScreen};
+
+mod omp_acp;
+use omp_acp::{OmpAcpBridgeEvent, OmpAcpObserver};
 
 #[path = "app/agent.rs"]
 mod app_agent;
@@ -118,8 +120,10 @@ pub use latency::{
 const HELP: &str = include_str!("help.txt");
 
 const MESSAGES_BUFFER_NAME: &str = "[Messages]";
+const STATUS_MESSAGE_PERIOD: Duration = Duration::from_secs(3);
 const GIT_HUNK_IDLE_PERIOD: Duration = Duration::from_millis(50);
 const LSP_SEMANTIC_IDLE_PERIOD: Duration = Duration::from_millis(750);
+const LINE_NUMBER_MARQUEE_FRAME_PERIOD: Duration = Duration::from_millis(140);
 type PresenterBackend = TerminaBackend<std::io::Stdout>;
 
 pub fn main_entry() -> Result<()> {
@@ -153,9 +157,11 @@ fn run_editor(cli: &Cli) -> Result<()> {
     presenter.publish(desired_frame(&mut layout, &app))?;
     let mut pending_input = None;
     let mut next_startup_frame = Instant::now() + STARTUP_ANIMATION_FRAME_PERIOD;
+    let mut next_line_number_marquee_frame = Instant::now() + LINE_NUMBER_MARQUEE_FRAME_PERIOD;
+    let mut deferred_render = false;
 
     while !app.quit {
-        let mut needs_render = false;
+        let mut needs_render = std::mem::take(&mut deferred_render);
         let input = match pending_input.take() {
             Some(input) => Some(input),
             None => terminal.poll_input(Some(Duration::from_millis(4))).context("read terminal input")?,
@@ -182,6 +188,7 @@ fn run_editor(cli: &Cli) -> Result<()> {
         } else if !app.shows_startup_screen() {
             next_startup_frame = now + STARTUP_ANIMATION_FRAME_PERIOD;
         }
+        needs_render |= poll_line_number_marquee(&mut layout, now, &mut next_line_number_marquee_frame);
         // Cursor visibility is foreground state and must be synchronized
         // before composing this frame. Provider demand is queued only after
         // publication below, so background scheduling cannot extend the
@@ -201,12 +208,12 @@ fn run_editor(cli: &Cli) -> Result<()> {
             // LSP immediately after publishing this input's desired frame so
             // neither continuous typing nor the physical-input clock delays
             // language-server availability.
-            let _ = app.poll_lsp();
+            deferred_render |= app.poll_lsp();
             // ACP follows the same contract: it starts with the buffer, stays
             // off the physical-input clock, and is integrated immediately
             // after the foreground frame rather than waiting for typing to
             // stop.
-            let _ = app.poll_agent_terminal();
+            deferred_render |= app.poll_agent_terminal()?;
         }
     }
     app.flush_wal()?;
@@ -286,6 +293,7 @@ const APP_POLL_PLUGINS: &[AppPollPlugin] = &[
     App::poll_terminal,
     App::poll_mapping_timeout,
     |app| Ok(app.poll_popup_timeout()),
+    |app| Ok(app.poll_message_timeout()),
 ];
 
 fn poll_app_work(app: &mut App) -> Result<bool> {
@@ -300,6 +308,16 @@ fn poll_app_work_before_frame(app: &mut App) -> Result<bool> {
         return Ok(false);
     }
     poll_app_work(app)
+}
+
+fn poll_line_number_marquee(layout: &mut ViewportLayout, now: Instant, next_frame: &mut Instant) -> bool {
+    if now < *next_frame {
+        return false;
+    }
+    while *next_frame <= now {
+        *next_frame += LINE_NUMBER_MARQUEE_FRAME_PERIOD;
+    }
+    layout.line_number_marquee_active() && layout.advance_line_number_marquee()
 }
 
 fn coalesce_mouse_scroll_input(
@@ -406,10 +424,13 @@ fn prefetch_document_end(
     let Some(frame) = frames.iter().find_map(|(buffer_id, frame)| (*buffer_id == app.active.buffer_id).then_some(frame)) else {
         return;
     };
+    let end_cursor = app.active.editor.document_end_byte();
+    let (end_line, end_column) = app.active.editor.line_column_at(end_cursor);
+    layout.prepare_status_overlay(&app.status_overlay_at(end_line, end_column));
     let page = rows.saturating_sub(1).checked_div(2).unwrap_or(1).max(1);
     let previous_top = top_line.saturating_sub(page);
     let previous_cursor = text.byte_of_line(last_line.saturating_sub(page));
-    for (target_top, cursor_byte) in [(previous_top, previous_cursor), (top_line, app.active.editor.document_end_byte())] {
+    for (target_top, cursor_byte) in [(previous_top, previous_cursor), (top_line, end_cursor)] {
         prefetch_editor_viewport(layout, app, window.id, frame, target_top, cursor_byte, line_decorations);
     }
 }
@@ -1467,6 +1488,7 @@ struct App {
     substitute_confirmation: Option<SubstituteConfirmation>,
     save_conflict: Option<SaveConflict>,
     message: String,
+    message_deadline: Option<(Instant, Box<str>)>,
     debug_messages: Vec<(Severity, Box<str>)>,
     status_overlays: RefCell<Vec<CachedStatusOverlay>>,
     search_decoration_cache: RefCell<Vec<CachedSearchDecorations>>,
@@ -1519,10 +1541,9 @@ struct App {
     breakpoints: BTreeMap<PathBuf, BTreeMap<usize, Option<String>>>,
     root_workspace: PathBuf,
     workspace_folders: Vec<PathBuf>,
+    workspace_trusted: bool,
     debug_ui_visible: bool,
     agent_hub: AgentHub,
-    agent_terminal: Option<PtySession>,
-    agent_terminal_mode: bool,
     agent_sidebar_visible: bool,
     last_staged_patch: Option<Vec<u8>>,
     theme: EditorTheme,
@@ -1590,213 +1611,20 @@ enum AgentRunState {
     Starting,
     Idle,
     Working,
-    Blocked,
     Done,
     Exited,
 }
 
-impl AgentRunState {
-    const fn sidebar(self) -> AgentSidebarStatus {
-        match self {
-            Self::Starting => AgentSidebarStatus::Starting,
-            Self::Idle => AgentSidebarStatus::Idle,
-            Self::Working => AgentSidebarStatus::Working,
-            Self::Blocked => AgentSidebarStatus::Blocked,
-            Self::Done => AgentSidebarStatus::Done,
-            Self::Exited => AgentSidebarStatus::Exited,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AgentTranscriptLine {
-    kind: AgentSidebarLineKind,
-    text: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentReplayStepKind {
-    Reasoning,
-    Response,
-    Change,
-    Tool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AgentReplayStep {
-    kind: AgentReplayStepKind,
-    key: Option<Box<str>>,
-    title: String,
-    detail: String,
-    status: Option<Box<str>>,
-    location: Option<AcpLocation>,
-}
-
-#[derive(Debug, Default, Clone)]
-struct AgentTurnReplay {
-    prompt: String,
-    prompt_message_id: Option<Box<str>>,
-    steps: Vec<AgentReplayStep>,
-    cursor: Option<usize>,
-    bytes: usize,
-}
-
-impl AgentTurnReplay {
-    const MAX_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_STEPS: usize = 512;
-    const MAX_STEP_BYTES: usize = 128 * 1024;
-
-    fn begin(&mut self, prompt: &str, message_id: Option<Box<str>>) {
-        self.prompt = bounded_agent_replay_text(prompt, Self::MAX_STEP_BYTES);
-        self.prompt_message_id = message_id;
-        self.steps.clear();
-        self.cursor = None;
-        self.bytes = self.prompt.len();
-    }
-
-    fn observe_user_message(&mut self, message_id: Option<Box<str>>, text: &str) {
-        let continues_prompt = message_id.is_some() && message_id == self.prompt_message_id && self.steps.is_empty();
-        if continues_prompt {
-            append_bounded_agent_replay_text(&mut self.prompt, text, Self::MAX_STEP_BYTES);
-            self.recount_and_bound();
-        } else {
-            self.begin(text, message_id);
-        }
-    }
-
-    fn append_message(&mut self, kind: AgentReplayStepKind, message_id: Option<Box<str>>, title: &str, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let coalesces = self.steps.last().is_some_and(|step| step.kind == kind && step.key == message_id);
-        if coalesces {
-            if let Some(step) = self.steps.last_mut() {
-                append_bounded_agent_replay_text(&mut step.detail, text, Self::MAX_STEP_BYTES);
-            }
-        } else {
-            self.steps.push(AgentReplayStep {
-                kind,
-                key: message_id,
-                title: title.to_owned(),
-                detail: bounded_agent_replay_text(text, Self::MAX_STEP_BYTES),
-                status: None,
-                location: None,
-            });
-        }
-        self.recount_and_bound();
-    }
-
-    fn upsert_tool(&mut self, id: Box<str>, title: Option<&str>, kind: Option<&str>, status: Option<Box<str>>, detail: &str, location: Option<AcpLocation>) {
-        let index = self
-            .steps
-            .iter()
-            .rposition(|step| step.key.as_deref() == Some(id.as_ref()) && matches!(step.kind, AgentReplayStepKind::Change | AgentReplayStepKind::Tool));
-        let replay_kind = if matches!(kind, Some("edit" | "delete" | "move")) { AgentReplayStepKind::Change } else { AgentReplayStepKind::Tool };
-        if let Some(index) = index {
-            let step = &mut self.steps[index];
-            if let Some(title) = title {
-                step.title = bounded_agent_replay_text(title, Self::MAX_STEP_BYTES);
-            }
-            if kind.is_some() {
-                step.kind = replay_kind;
-            }
-            if status.is_some() {
-                step.status = status;
-            }
-            if !detail.is_empty() {
-                step.detail = bounded_agent_replay_text(detail, Self::MAX_STEP_BYTES);
-            }
-            if location.is_some() {
-                step.location = location;
-            }
-        } else {
-            self.steps.push(AgentReplayStep {
-                kind: replay_kind,
-                key: Some(id),
-                title: bounded_agent_replay_text(title.unwrap_or("Tool"), Self::MAX_STEP_BYTES),
-                detail: bounded_agent_replay_text(detail, Self::MAX_STEP_BYTES),
-                status,
-                location,
-            });
-        }
-        self.recount_and_bound();
-    }
-
-    fn back(&mut self) -> bool {
-        let Some(last) = self.steps.len().checked_sub(1) else {
-            return false;
-        };
-        self.cursor = Some(self.cursor.map_or(last, |cursor| cursor.saturating_sub(1)));
-        true
-    }
-
-    fn forward(&mut self) -> bool {
-        let Some(cursor) = self.cursor else {
-            return false;
-        };
-        let next = cursor.saturating_add(1);
-        self.cursor = (next < self.steps.len()).then_some(next);
-        true
-    }
-
-    fn current(&self) -> Option<(usize, &AgentReplayStep)> {
-        self.cursor.and_then(|cursor| self.steps.get(cursor).map(|step| (cursor, step)))
-    }
-
-    fn current_reason(&self) -> Option<&str> {
-        let (cursor, step) = self.current()?;
-        if step.kind == AgentReplayStepKind::Reasoning {
-            return Some(step.detail.as_str());
-        }
-        self.steps[..cursor].iter().rev().find(|candidate| candidate.kind == AgentReplayStepKind::Reasoning).map(|candidate| candidate.detail.as_str())
-    }
-
-    fn recount_and_bound(&mut self) {
-        self.bytes = self.prompt.len().saturating_add(self.steps.iter().map(agent_replay_step_bytes).sum::<usize>());
-        while self.steps.len() > Self::MAX_STEPS || self.bytes > Self::MAX_BYTES {
-            if self.steps.is_empty() {
-                break;
-            }
-            let removed = self.steps.remove(0);
-            self.bytes = self.bytes.saturating_sub(agent_replay_step_bytes(&removed));
-            self.cursor = self.cursor.map(|cursor| cursor.saturating_sub(1));
-        }
-    }
-}
-
-fn agent_replay_step_bytes(step: &AgentReplayStep) -> usize {
-    step.title
-        .len()
-        .saturating_add(step.detail.len())
-        .saturating_add(step.key.as_deref().map_or(0, str::len))
-        .saturating_add(step.status.as_deref().map_or(0, str::len))
-}
-
-fn bounded_agent_replay_text(text: &str, limit: usize) -> String {
-    let mut output = String::new();
-    append_bounded_agent_replay_text(&mut output, text, limit);
-    output
-}
-
-fn append_bounded_agent_replay_text(output: &mut String, text: &str, limit: usize) {
-    let available = limit.saturating_sub(output.len());
-    let mut end = text.len().min(available);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    output.push_str(&text[..end]);
-}
-
-#[derive(Debug, Clone)]
 struct AgentSessionState {
     id: Box<str>,
     name: String,
     title: String,
     state: AgentRunState,
     unread: bool,
-    transcript: Vec<AgentTranscriptLine>,
-    transcript_bytes: usize,
-    replay: AgentTurnReplay,
+    rendered_replay: AgentRenderedReplay,
+    terminal: Option<PtySession>,
+    acp_observer: Option<OmpAcpObserver>,
+    pending_replay_metadata: VecDeque<PendingAgentReplayMetadata>,
     pending_location: Option<AcpLocation>,
     config_options: serde_json::Value,
 }
@@ -1809,47 +1637,137 @@ impl AgentSessionState {
             name,
             state: AgentRunState::Idle,
             unread: false,
-            transcript: Vec::new(),
-            transcript_bytes: 0,
-            replay: AgentTurnReplay::default(),
+            rendered_replay: AgentRenderedReplay::default(),
+            terminal: None,
+            acp_observer: None,
+            pending_replay_metadata: VecDeque::new(),
             pending_location: None,
             config_options,
         }
     }
 
-    fn append(&mut self, kind: AgentSidebarLineKind, text: &str) {
-        const MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
-        const MAX_TRANSCRIPT_LINES: usize = 4096;
-        if text.is_empty() {
-            return;
-        }
-        if self.transcript.last().is_some_and(|line| line.kind == kind) {
-            if let Some(last) = self.transcript.last_mut() {
-                last.text.push_str(text);
-            }
-        } else {
-            self.transcript.push(AgentTranscriptLine { kind, text: text.to_owned() });
-        }
-        self.transcript_bytes = self.transcript_bytes.saturating_add(text.len());
-        while self.transcript.len() > MAX_TRANSCRIPT_LINES || self.transcript_bytes > MAX_TRANSCRIPT_BYTES {
-            let removed = self.transcript.remove(0);
-            self.transcript_bytes = self.transcript_bytes.saturating_sub(removed.text.len());
-        }
+    fn with_terminal(mut self, terminal: PtySession) -> Self {
+        self.terminal = Some(terminal);
+        self
+    }
+
+    fn with_acp_observer(mut self, observer: OmpAcpObserver) -> Self {
+        self.acp_observer = Some(observer);
+        self
     }
 }
 
-#[derive(Debug, Clone)]
-struct AgentPermissionOption {
-    id: Box<str>,
-    name: Box<str>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentRenderedFrame {
+    rows: Vec<CellRow>,
+    cursor: (usize, usize),
+    bytes: usize,
+    acp: Option<AgentReplayMetadata>,
 }
 
-#[derive(Debug, Clone)]
-struct AgentPermission {
-    request_id: serde_json::Value,
-    session_id: Box<str>,
-    title: Box<str>,
-    options: Vec<AgentPermissionOption>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentReplayMetadata {
+    actor: Box<str>,
+    activity: Box<str>,
+    location: Option<AcpLocation>,
+}
+
+#[derive(Debug)]
+struct PendingAgentReplayMetadata {
+    metadata: AgentReplayMetadata,
+    polls_without_terminal_change: u8,
+}
+
+#[derive(Debug, Default)]
+struct AgentRenderedReplay {
+    frames: Vec<AgentRenderedFrame>,
+    cursor: Option<usize>,
+    bytes: usize,
+    recording: bool,
+    finish_pending: bool,
+}
+
+impl AgentRenderedReplay {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_FRAMES: usize = 256;
+
+    fn begin(&mut self, frame: AgentRenderedFrame) {
+        self.frames.clear();
+        self.cursor = None;
+        self.bytes = 0;
+        self.recording = true;
+        self.finish_pending = false;
+        self.push(frame);
+    }
+
+    fn capture(&mut self, frame: AgentRenderedFrame) {
+        if self.recording {
+            self.push(frame);
+        }
+    }
+    fn finish_after_poll(&mut self) {
+        self.finish_pending = true;
+    }
+
+    fn finish_poll(&mut self) {
+        if std::mem::take(&mut self.finish_pending) {
+            self.recording = false;
+        }
+    }
+
+    fn push(&mut self, frame: AgentRenderedFrame) {
+        if frame.bytes > Self::MAX_BYTES {
+            return;
+        }
+        if self.frames.last().is_some_and(|previous| previous.rows == frame.rows && previous.cursor == frame.cursor && previous.acp == frame.acp) {
+            return;
+        }
+        self.bytes = self.bytes.saturating_add(frame.bytes);
+        self.frames.push(frame);
+        while self.frames.len() > Self::MAX_FRAMES || self.bytes > Self::MAX_BYTES {
+            if self.frames.len() <= 1 {
+                break;
+            }
+            let removed = self.frames.remove(0);
+            self.bytes = self.bytes.saturating_sub(removed.bytes);
+            self.cursor = self.cursor.map(|cursor| cursor.saturating_sub(1));
+        }
+    }
+
+    fn back(&mut self) -> bool {
+        let Some(last) = self.frames.len().checked_sub(1) else {
+            return false;
+        };
+        let semantic = self.frames.iter().any(|frame| frame.acp.is_some());
+        if semantic {
+            let before = self.cursor.unwrap_or(self.frames.len());
+            let Some(previous) = self.frames[..before].iter().rposition(|frame| frame.acp.is_some()) else {
+                return false;
+            };
+            self.cursor = Some(previous);
+        } else {
+            self.cursor = Some(self.cursor.map_or(last, |cursor| cursor.saturating_sub(1)));
+        }
+        true
+    }
+
+    fn forward(&mut self) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        let semantic = self.frames.iter().any(|frame| frame.acp.is_some());
+        self.cursor = if semantic {
+            self.frames[cursor.saturating_add(1)..].iter().position(|frame| frame.acp.is_some()).map(|offset| cursor.saturating_add(1).saturating_add(offset))
+        } else {
+            let next = cursor.saturating_add(1);
+            (next < self.frames.len()).then_some(next)
+        };
+        true
+    }
+
+    fn current(&self) -> Option<(usize, &AgentRenderedFrame)> {
+        self.cursor.and_then(|cursor| self.frames.get(cursor).map(|frame| (cursor, frame)))
+    }
 }
 
 struct AgentHub {
@@ -1860,11 +1778,9 @@ struct AgentHub {
     loading_sessions: BTreeSet<Box<str>>,
     active: Option<usize>,
     composer: String,
-    scroll_rows: usize,
     follow: bool,
     creating: bool,
     create_when_ready: bool,
-    pending_permissions: Vec<AgentPermission>,
     session_list_ready: bool,
     next_name: usize,
 }
@@ -1879,11 +1795,9 @@ impl Default for AgentHub {
             loading_sessions: BTreeSet::new(),
             active: None,
             composer: String::new(),
-            scroll_rows: 0,
             follow: true,
             creating: false,
             create_when_ready: false,
-            pending_permissions: Vec::new(),
             session_list_ready: false,
             next_name: 1,
         }
@@ -1998,8 +1912,20 @@ impl DecorationState {
     }
 
     fn advance(&mut self, transaction: &Transaction) {
-        self.overrides = std::mem::take(&mut self.overrides).into_iter().filter_map(|span| map_decoration_span(span, transaction)).collect();
-        self.invalidated = std::mem::take(&mut self.invalidated).into_iter().filter_map(|range| map_range(range, transaction)).collect();
+        self.overrides.retain_mut(|span| {
+            let Some(mapped) = map_decoration_span(span.clone(), transaction) else {
+                return false;
+            };
+            *span = mapped;
+            true
+        });
+        self.invalidated.retain_mut(|range| {
+            let Some(mapped) = map_range(range.clone(), transaction) else {
+                return false;
+            };
+            *range = mapped;
+            true
+        });
         if self.transforms.last().is_some_and(|previous| previous.is_mapping_inverse(transaction)) {
             self.transforms.pop();
         } else {

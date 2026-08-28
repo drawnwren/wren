@@ -46,14 +46,18 @@ impl App {
             pending_transactions.extend(transactions.iter().cloned());
         }
         let frame = self.active.editor.frame();
-        let mut targets = changed_syntax_targets(&frame.text, transactions);
-        if targets.is_empty() {
+        let pending = self.provider_refresh_ranges.entry(self.active.document_id).or_default();
+        pending.retain_mut(|range| {
+            let Some(mapped) = transactions.iter().try_fold(range.clone(), map_range) else {
+                return false;
+            };
+            *range = mapped;
+            true
+        });
+        extend_changed_syntax_targets(&frame.text, transactions, pending);
+        if pending.is_empty() {
             return;
         }
-        targets.sort_by_key(|target| target.start);
-        let pending = self.provider_refresh_ranges.entry(self.active.document_id).or_default();
-        *pending =
-            std::mem::take(pending).into_iter().filter_map(|range| transactions.iter().try_fold(range, map_range)).chain(targets.iter().cloned()).collect();
         merge_ranges(pending);
         let revision = self.active.editor.revision();
         let state = self.decorations.entry(self.active.buffer_id).or_insert_with(|| BufferDecorations::new(revision, Vec::new()));
@@ -567,7 +571,7 @@ impl App {
     }
 }
 
-fn changed_syntax_targets(text: &FrameText, transactions: &[Transaction]) -> Vec<Range<usize>> {
+fn extend_changed_syntax_targets(text: &FrameText, transactions: &[Transaction], targets: &mut Vec<Range<usize>>) {
     let changed = transactions.iter().enumerate().flat_map(|(index, transaction)| {
         transaction.edits().iter().filter_map(move |edit| {
             let range = transaction.map_range(edit.range.clone(), Bias::Left, Bias::Right).ok()?;
@@ -577,19 +581,14 @@ fn changed_syntax_targets(text: &FrameText, transactions: &[Transaction]) -> Vec
         })
     });
     let text_len = text.len();
-    let mut targets = changed
-        .into_iter()
-        .map(|range| {
-            let start = range.start;
-            let end = range.end;
-            let start_line = text.line_of_byte(start.min(text_len));
-            let end_line = text.line_of_byte(end.min(text_len));
-            let target_start_line = start_line.saturating_sub(1);
-            let target_end_line = end_line.saturating_add(2);
-            text.byte_of_line(target_start_line)..text.byte_of_line(target_end_line).max(start).min(text_len)
-        })
-        .collect::<Vec<_>>();
+    targets.extend(changed.map(|range| {
+        let start = range.start;
+        let end = range.end;
+        let start_line = text.line_of_byte(start.min(text_len));
+        let end_line = text.line_of_byte(end.min(text_len));
+        let target_start_line = start_line.saturating_sub(1);
+        let target_end_line = end_line.saturating_add(2);
+        text.byte_of_line(target_start_line)..text.byte_of_line(target_end_line).max(start).min(text_len)
+    }));
     targets.sort_by_key(|target| target.start);
-    merge_ranges(&mut targets);
-    targets
 }

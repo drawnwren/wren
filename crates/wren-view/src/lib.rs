@@ -549,6 +549,7 @@ pub struct PickerOverlay {
     pub preview_title: Box<str>,
     pub preview: Box<str>,
     pub preview_scroll: usize,
+    pub preview_line_numbers: bool,
     pub preview_highlight_line: Option<usize>,
     pub preview_decorations: Vec<DecorationSpan>,
     pub footer: Box<str>,
@@ -584,54 +585,26 @@ pub struct TerminalSidebar<'a> {
     pub rows: &'a [CellRow],
     pub cursor: (usize, usize),
     pub focused: bool,
+    /// Independently running terminal sessions shown above the selected
+    /// application's unmodified terminal cells.
+    pub sessions: &'a [TerminalSessionTab<'a>],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentSidebarStatus {
+pub enum TerminalSessionStatus {
     Starting,
     Idle,
     Working,
-    Blocked,
     Done,
     Exited,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct AgentSidebarTab<'a> {
+pub struct TerminalSessionTab<'a> {
     pub name: &'a str,
-    pub status: AgentSidebarStatus,
+    pub status: TerminalSessionStatus,
     pub active: bool,
     pub unread: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentSidebarLineKind {
-    User,
-    Agent,
-    Thought,
-    Tool,
-    System,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct AgentSidebarLine<'a> {
-    pub kind: AgentSidebarLineKind,
-    pub text: &'a str,
-}
-
-/// Editor-owned ACP conversation surface. Unlike `TerminalSidebar`, this is
-/// semantic state: tabs remain independently addressable while their agents
-/// work, and source following can be represented without terminal scraping.
-#[derive(Debug, Clone, Copy)]
-pub struct AgentSidebar<'a> {
-    pub tabs: &'a [AgentSidebarTab<'a>],
-    pub title: &'a str,
-    pub lines: &'a [AgentSidebarLine<'a>],
-    pub composer: &'a str,
-    pub scroll_rows: usize,
-    pub follow: bool,
-    pub replay_position: Option<(usize, usize)>,
-    pub focused: bool,
 }
 
 impl TextPopup {
@@ -849,6 +822,7 @@ struct EditorRenderSettings {
     line_numbers: bool,
     relative_numbers: bool,
     number_width: usize,
+    line_number_marquee_phase: usize,
     color_column: Option<usize>,
     theme: CatppuccinPalette,
 }
@@ -950,6 +924,7 @@ pub struct ViewportLayout {
     line_numbers: bool,
     relative_numbers: bool,
     number_width: usize,
+    line_number_marquee_phase: usize,
     color_column: Option<usize>,
     theme: CatppuccinPalette,
     epoch: u64,
@@ -978,6 +953,7 @@ impl ViewportLayout {
             line_numbers: false,
             relative_numbers: false,
             number_width: 0,
+            line_number_marquee_phase: 0,
             color_column: None,
             theme: CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha),
             epoch: 0,
@@ -1043,6 +1019,73 @@ impl ViewportLayout {
         self.cached_decoration_compositions.clear();
         self.cached_status_rows.clear();
         self.pane_layouts.clear();
+    }
+
+    fn clear_editor_row_caches(&mut self) {
+        self.cached_rows.clear();
+        self.cached_logical_rows.clear();
+        self.cached_editor_render = None;
+        self.cached_editor_viewports.clear();
+        for pane in self.pane_layouts.values_mut() {
+            pane.clear_editor_row_caches();
+        }
+    }
+
+    /// Advances overflowing line numbers through a fixed-width, bouncing
+    /// marquee. The return value is true only when a visible gutter window
+    /// changed and therefore needs a new frame.
+    pub fn advance_line_number_marquee(&mut self) -> bool {
+        let previous = self.line_number_marquee_phase;
+        let next = previous.wrapping_add(1);
+        let changed = self.line_number_marquee_window_changed(previous, next);
+        self.set_line_number_marquee_phase(next);
+        if changed {
+            self.clear_editor_row_caches();
+        }
+        changed
+    }
+
+    #[must_use]
+    pub fn line_number_marquee_active(&self) -> bool {
+        self.own_line_number_marquee_active() || self.pane_layouts.values().any(|pane| pane.line_number_marquee_active())
+    }
+
+    fn own_line_number_marquee_active(&self) -> bool {
+        let Some(render) = &self.cached_editor_render else {
+            return false;
+        };
+        let field = render.settings.number_width.min(render.settings.width.saturating_sub(1)).saturating_sub(1);
+        field > 0
+            && render.content_row_lines.iter().flatten().copied().any(|line| {
+                !render.line_decorations.iter().any(|decoration| decoration.line == line)
+                    && decimal_digit_count(line_number_value(line, render.relative_cursor_line.unwrap_or(line), render.settings.relative_numbers)) > field
+            })
+    }
+
+    fn line_number_marquee_window_changed(&self, previous: usize, next: usize) -> bool {
+        self.own_line_number_marquee_window_changed(previous, next)
+            || self.pane_layouts.values().any(|pane| pane.line_number_marquee_window_changed(previous, next))
+    }
+
+    fn own_line_number_marquee_window_changed(&self, previous: usize, next: usize) -> bool {
+        let Some(render) = &self.cached_editor_render else {
+            return false;
+        };
+        let field = render.settings.number_width.min(render.settings.width.saturating_sub(1)).saturating_sub(1);
+        field > 0
+            && render.content_row_lines.iter().flatten().copied().any(|line| {
+                let value = line_number_value(line, render.relative_cursor_line.unwrap_or(line), render.settings.relative_numbers);
+                let digits = decimal_digit_count(value);
+                !render.line_decorations.iter().any(|decoration| decoration.line == line)
+                    && marquee_window_start(digits, field, previous) != marquee_window_start(digits, field, next)
+            })
+    }
+
+    fn set_line_number_marquee_phase(&mut self, phase: usize) {
+        self.line_number_marquee_phase = phase;
+        for pane in self.pane_layouts.values_mut() {
+            pane.set_line_number_marquee_phase(phase);
+        }
     }
 
     /// Canonicalizes separately owned decoration layers without rebuilding an
@@ -1117,6 +1160,7 @@ impl ViewportLayout {
         pane.line_numbers = self.line_numbers;
         pane.relative_numbers = self.relative_numbers;
         pane.number_width = self.number_width;
+        pane.line_number_marquee_phase = self.line_number_marquee_phase;
         pane.color_column = self.color_column;
         pane.theme = self.theme;
         pane.ensure_cursor_visible(frame, 0);
@@ -1426,6 +1470,7 @@ impl ViewportLayout {
             line_numbers: self.line_numbers,
             relative_numbers: self.relative_numbers,
             number_width: self.number_width,
+            line_number_marquee_phase: self.line_number_marquee_phase,
             color_column: self.color_column,
             theme: self.theme,
         }
@@ -1489,7 +1534,12 @@ impl ViewportLayout {
         });
         if layout.gutter > 0 {
             let cursor_line = frame.text.line_of_byte(frame.cursor_byte);
-            prepend_line_numbers(&mut rows, &builder.row_lines, cursor_line, layout.gutter, self.relative_numbers, line_decorations);
+            prepend_line_numbers(
+                &mut rows,
+                &builder.row_lines,
+                LineNumberRender { cursor_line, width: layout.gutter, relative: self.relative_numbers, marquee_phase: self.line_number_marquee_phase },
+                line_decorations,
+            );
             cursor.0 = cursor.0.saturating_add(layout.gutter);
         }
         if let Some(column) = self.color_column {
@@ -1641,7 +1691,13 @@ impl ViewportLayout {
         );
         if self.relative_numbers && !exact {
             for row in &mut rows {
-                replace_line_number(Arc::make_mut(row), line, cursor_line, gutter, true, request.line_decorations, self.theme);
+                replace_line_number(
+                    Arc::make_mut(row),
+                    line,
+                    LineNumberRender { cursor_line, width: gutter, relative: true, marquee_phase: self.line_number_marquee_phase },
+                    request.line_decorations,
+                    self.theme,
+                );
             }
         }
         if row_count <= remaining && !exact {
@@ -1717,7 +1773,12 @@ impl ViewportLayout {
         builder.push_frame_document(text, start..end, usize::MAX, decorations);
         let mut rows = builder.rows;
         if gutter > 0 {
-            prepend_line_numbers(&mut rows, &builder.row_lines, cursor_line, gutter, self.relative_numbers, line_decorations);
+            prepend_line_numbers(
+                &mut rows,
+                &builder.row_lines,
+                LineNumberRender { cursor_line, width: gutter, relative: self.relative_numbers, marquee_phase: self.line_number_marquee_phase },
+                line_decorations,
+            );
         }
         if let Some(column) = self.color_column {
             mark_color_column(&mut rows, gutter.saturating_add(column.saturating_sub(1)), self.width, CatppuccinColor::Mantle);
@@ -1929,6 +1990,7 @@ impl ViewportLayout {
         preview.line_numbers = self.line_numbers;
         preview.relative_numbers = self.relative_numbers;
         preview.number_width = self.number_width;
+        preview.line_number_marquee_phase = self.line_number_marquee_phase;
         preview.color_column = self.color_column;
         preview.theme = self.theme;
         preview.ensure_cursor_visible(frame, 0);
@@ -1986,6 +2048,7 @@ impl ViewportLayout {
         pane.line_numbers = self.line_numbers;
         pane.relative_numbers = self.relative_numbers;
         pane.number_width = self.number_width;
+        pane.set_line_number_marquee_phase(self.line_number_marquee_phase);
         pane.color_column = self.color_column;
         pane.set_theme(self.theme);
         pane.ensure_cursor_visible(frame, 0);
@@ -2036,26 +2099,7 @@ impl ViewportLayout {
             );
         }
         if geometry.preview_visible {
-            let divider_column = geometry.column + 1 + geometry.result_width;
-            for target in rows.iter_mut().take(geometry.prompt_row).skip(geometry.row + 1) {
-                paint_text(target, divider_column, 1, "│", border);
-            }
-            let preview_column = divider_column + 1;
-            paint_text(&mut rows[geometry.row + 1], preview_column, geometry.preview_width, &format!(" {} ", picker.preview_title), title);
-            let preview_lines = wrap_popup_text(&picker.preview, geometry.preview_width, self.tab_width);
-            for (line_offset, line) in preview_lines.iter().filter(|line| line.source_line >= picker.preview_scroll).take(geometry.content_height).enumerate() {
-                let style = if picker.preview_highlight_line == Some(line.source_line) { selected_style } else { base };
-                paint_text(&mut rows[geometry.content_start + line_offset], preview_column, geometry.preview_width, &line.text, style);
-                paint_decorated_popup_text(
-                    &mut rows[geometry.content_start + line_offset],
-                    preview_column,
-                    line,
-                    &picker.preview_decorations,
-                    style,
-                    self.tab_width,
-                    self.theme,
-                );
-            }
+            self.paint_picker_preview(&mut rows, geometry, picker);
         }
         self.finish_overlay(
             grid,
@@ -2065,6 +2109,49 @@ impl ViewportLayout {
                 geometry.prompt_row,
             ),
         )
+    }
+
+    fn paint_picker_preview(&self, rows: &mut [CellRow], geometry: PickerGeometry, picker: &PickerOverlay) {
+        let base = CellStyle::rgb(self.theme.color(CatppuccinColor::Text), self.theme.color(CatppuccinColor::Mantle));
+        let border = CellStyle::rgb(self.theme.color(CatppuccinColor::Blue), self.theme.color(CatppuccinColor::Mantle)).with_bold();
+        let title = CellStyle::rgb(self.theme.color(CatppuccinColor::Lavender), self.theme.color(CatppuccinColor::Mantle)).with_bold();
+        let selected_style = CellStyle::rgb(self.theme.color(CatppuccinColor::Text), self.theme.color(CatppuccinColor::Surface2)).with_bold();
+        let divider_column = geometry.column + 1 + geometry.result_width;
+        for target in rows.iter_mut().take(geometry.prompt_row).skip(geometry.row + 1) {
+            paint_text(target, divider_column, 1, "│", border);
+        }
+        let preview_column = divider_column + 1;
+        let preview_title = trailing_popup_title(&picker.preview_title, geometry.preview_width);
+        paint_text(&mut rows[geometry.row + 1], preview_column, geometry.preview_width, &preview_title, title);
+        let number_width = if picker.preview_line_numbers { 5.min(geometry.preview_width.saturating_sub(1)) } else { 0 };
+        let text_width = geometry.preview_width.saturating_sub(number_width).max(1);
+        let text_column = preview_column + number_width;
+        let preview_lines = wrap_popup_text(&picker.preview, text_width, self.tab_width);
+        let mut previous_source_line = None;
+        for (line_offset, line) in preview_lines.iter().filter(|line| line.source_line >= picker.preview_scroll).take(geometry.content_height).enumerate() {
+            let style = if picker.preview_highlight_line == Some(line.source_line) { selected_style } else { base };
+            if number_width > 0 {
+                let number =
+                    if previous_source_line == Some(line.source_line) { " ".repeat(number_width) } else { popup_line_number(line.source_line, number_width) };
+                let number_style = if picker.preview_highlight_line == Some(line.source_line) {
+                    selected_style
+                } else {
+                    CellStyle::rgb(self.theme.color(CatppuccinColor::Overlay1), self.theme.color(CatppuccinColor::Mantle))
+                };
+                paint_text(&mut rows[geometry.content_start + line_offset], preview_column, number_width, &number, number_style);
+            }
+            paint_text(&mut rows[geometry.content_start + line_offset], text_column, text_width, &line.text, style);
+            paint_decorated_popup_text(
+                &mut rows[geometry.content_start + line_offset],
+                text_column,
+                line,
+                &picker.preview_decorations,
+                style,
+                self.tab_width,
+                self.theme,
+            );
+            previous_source_line = Some(line.source_line);
+        }
     }
 
     fn picker_geometry(&self) -> PickerGeometry {
@@ -2219,6 +2306,7 @@ impl ViewportLayout {
             return grid;
         };
         let inner_width = self.width.saturating_sub(column.saturating_add(1));
+        let header_rows = usize::from(!sidebar.sessions.is_empty());
         let mut rows = overlay_rows(&grid);
         for row in &mut rows {
             materialize_row_tail(row, column);
@@ -2231,86 +2319,25 @@ impl ViewportLayout {
                 row,
                 column.saturating_add(1),
                 inner_width,
-                sidebar.rows.get(row_index).map_or(&[] as &[Cell], |source| source.cells.as_slice()).iter().cloned(),
+                row_index
+                    .checked_sub(header_rows)
+                    .and_then(|terminal_row| sidebar.rows.get(terminal_row))
+                    .map_or(&[] as &[Cell], |source| source.cells.as_slice())
+                    .iter()
+                    .cloned(),
                 terminal_base,
             );
         }
-        let cursor = if sidebar.focused {
-            (column.saturating_add(1).saturating_add(sidebar.cursor.0.min(inner_width.saturating_sub(1))), sidebar.cursor.1.min(self.height.saturating_sub(1)))
-        } else {
-            grid.cursor
-        };
-        self.finish_overlay(grid, rows, cursor)
-    }
-
-    /// Composites the native multi-agent ACP surface into the right dock.
-    pub fn apply_agent_sidebar(&mut self, grid: DesiredGrid, sidebar: AgentSidebar<'_>) -> DesiredGrid {
-        let Some(column) = self.terminal_sidebar_column() else {
-            return grid;
-        };
-        let inner_width = self.width.saturating_sub(column.saturating_add(1));
-        if inner_width == 0 || self.height < 4 {
-            return grid;
-        }
-        let mut rows = overlay_rows(&grid);
-        for row in &mut rows {
-            materialize_row_tail(row, column);
-        }
-        let base = CellStyle::rgb(self.theme.color(CatppuccinColor::Text), self.theme.color(CatppuccinColor::Base));
-        let border = CellStyle::rgb(self.theme.color(CatppuccinColor::Blue), self.theme.color(CatppuccinColor::Base));
-        let muted = CellStyle::rgb(self.theme.color(CatppuccinColor::Subtext0), self.theme.color(CatppuccinColor::Base));
-        let selected = CellStyle::rgb(self.theme.color(CatppuccinColor::Text), self.theme.color(CatppuccinColor::Surface1)).with_bold();
-        for row in &mut rows {
-            paint_text(row, column, 1, "│", border);
-            replace_cells(row, column.saturating_add(1), inner_width, std::iter::empty(), base);
-        }
-
-        let tab_text = agent_sidebar_tab_text(sidebar.tabs);
-        paint_text(&mut rows[0], column + 1, inner_width, &tab_text, selected);
-        let title = if sidebar.title.is_empty() { "OMP agent" } else { sidebar.title };
-        let hint = sidebar.replay_position.map_or_else(
-            || {
-                let follow = if sidebar.follow { "follow:on" } else { "follow:paused" };
-                format!("{title} · {follow} · ^B replay · ^O source")
-            },
-            |(position, total)| format!("{title} · replay {position}/{total} · ^B back · ^E next/live"),
-        );
-        paint_text(&mut rows[1], column + 1, inner_width, &hint, muted);
-
-        let body_start = 2;
-        let composer_rows = agent_sidebar_composer_rows(sidebar.composer, inner_width, self.tab_width, 4.min(self.height.saturating_sub(body_start)).max(1));
-        let composer_start = self.height.saturating_sub(composer_rows.len());
-        let body_capacity = composer_start.saturating_sub(body_start);
-        // Conversation history is bounded but may still contain thousands of
-        // rows. The dock shows only a small tail, so build backwards and stop
-        // after the visible window plus requested scrollback instead of
-        // re-wrapping the entire transcript on every agent switch.
-        let (rendered, start) = if sidebar.replay_position.is_some() {
-            (agent_sidebar_replay_rows(sidebar.lines, inner_width, self.tab_width, sidebar.scroll_rows, body_capacity), 0)
-        } else {
-            let needed_rows = body_capacity.saturating_add(sidebar.scroll_rows).saturating_add(1);
-            let rendered = agent_sidebar_history_rows(sidebar.lines, inner_width, self.tab_width, needed_rows);
-            let maximum_scroll = rendered.len().saturating_sub(body_capacity);
-            let scroll = sidebar.scroll_rows.min(maximum_scroll);
-            let start = rendered.len().saturating_sub(body_capacity).saturating_sub(scroll);
-            (rendered, start)
-        };
-        for (offset, (text, kind)) in rendered.iter().skip(start).take(body_capacity).enumerate() {
-            let style = match kind {
-                AgentSidebarLineKind::User => CellStyle::rgb(self.theme.color(CatppuccinColor::Green), self.theme.color(CatppuccinColor::Base)),
-                AgentSidebarLineKind::Agent => base,
-                AgentSidebarLineKind::Thought | AgentSidebarLineKind::System => muted,
-                AgentSidebarLineKind::Tool => CellStyle::rgb(self.theme.color(CatppuccinColor::Mauve), self.theme.color(CatppuccinColor::Base)),
-            };
-            paint_text(&mut rows[body_start + offset], column + 1, inner_width, text, style);
-        }
-        for (offset, composer) in composer_rows.iter().enumerate() {
-            paint_text(&mut rows[composer_start + offset], column + 1, inner_width, composer, if sidebar.focused { selected } else { muted });
+        if header_rows > 0 {
+            let tabs = terminal_session_tab_text(sidebar.sessions, inner_width);
+            let tab_style = CellStyle::rgb(self.theme.color(CatppuccinColor::Subtext0), self.theme.color(CatppuccinColor::Surface0)).with_bold();
+            paint_text(&mut rows[0], column.saturating_add(1), inner_width, &tabs, tab_style);
         }
         let cursor = if sidebar.focused {
-            let cursor_row = composer_start.saturating_add(composer_rows.len().saturating_sub(1));
-            let cursor_column = composer_rows.last().map_or(0, |line| display_width(line, self.tab_width)).min(inner_width.saturating_sub(1));
-            (column.saturating_add(1).saturating_add(cursor_column).min(self.width.saturating_sub(1)), cursor_row)
+            (
+                column.saturating_add(1).saturating_add(sidebar.cursor.0.min(inner_width.saturating_sub(1))),
+                sidebar.cursor.1.saturating_add(header_rows).min(self.height.saturating_sub(1)),
+            )
         } else {
             grid.cursor
         };
@@ -2428,7 +2455,22 @@ impl ViewportLayout {
         let raster_layers = grid.raster_layers;
         let mut rows = grid.rows;
         let row_index = self.height - 1;
-        let row = self.cached_status_rows.iter().rev().find(|(cached, _)| cached == status).map(|(_, row)| Arc::clone(row)).unwrap_or_else(|| {
+        let row = self.status_overlay_row(status);
+        if let Some(target) = rows.get_mut(row_index) {
+            *target = row;
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        DesiredGrid { epoch: self.epoch, width, height, rows, cursor, raster_layers }
+    }
+
+    /// Cache a cursor-dependent status row for a prefetched viewport without
+    /// replacing the grid currently owned by the presenter.
+    pub fn prepare_status_overlay(&mut self, status: &StatusOverlay) {
+        std::hint::black_box(self.status_overlay_row(status));
+    }
+
+    fn status_overlay_row(&mut self, status: &StatusOverlay) -> Arc<CellRow> {
+        self.cached_status_rows.iter().rev().find(|(cached, _)| cached == status).map(|(_, row)| Arc::clone(row)).unwrap_or_else(|| {
             let base_style = CellStyle::rgb(self.theme.color(CatppuccinColor::Subtext1), self.theme.color(CatppuccinColor::Mantle));
             let mut row = CellRow { cells: Vec::with_capacity(self.width) };
             let mut left_column = 0;
@@ -2454,12 +2496,7 @@ impl ViewportLayout {
                 self.cached_status_rows.remove(0);
             }
             row
-        });
-        if let Some(target) = rows.get_mut(row_index) {
-            *target = row;
-        }
-        self.epoch = self.epoch.saturating_add(1);
-        DesiredGrid { epoch: self.epoch, width, height, rows, cursor, raster_layers }
+        })
     }
 
     fn finish_overlay(&mut self, grid: DesiredGrid, rows: Vec<CellRow>, cursor: (usize, usize)) -> DesiredGrid {
@@ -2479,125 +2516,108 @@ fn overlay_rows(grid: &DesiredGrid) -> Vec<CellRow> {
     grid.rows.iter().map(|row| row.as_ref().clone()).collect()
 }
 
-fn agent_sidebar_tab_text(tabs: &[AgentSidebarTab<'_>]) -> String {
-    let mut text = String::new();
-    for tab in tabs {
-        if !text.is_empty() {
+fn trailing_popup_title(title: &str, width: usize) -> String {
+    let inner_width = width.saturating_sub(2);
+    let mut graphemes = Vec::new();
+    let mut used = 0_usize;
+    for grapheme in title.graphemes(true).rev() {
+        let grapheme_width = display_width(grapheme, 1);
+        if used.saturating_add(grapheme_width) > inner_width {
+            break;
+        }
+        graphemes.push(grapheme);
+        used = used.saturating_add(grapheme_width);
+    }
+    graphemes.reverse();
+    format!(" {} ", graphemes.concat())
+}
+
+fn popup_line_number(source_line: usize, width: usize) -> String {
+    let field = width.saturating_sub(1);
+    let number = source_line.saturating_add(1).to_string();
+    let visible = &number[number.len().saturating_sub(field)..];
+    format!("{visible:>field$} ")
+}
+
+const fn terminal_session_status_character(status: TerminalSessionStatus) -> char {
+    match status {
+        TerminalSessionStatus::Starting => '◌',
+        TerminalSessionStatus::Idle => '○',
+        TerminalSessionStatus::Working => '●',
+        TerminalSessionStatus::Done => '✓',
+        TerminalSessionStatus::Exited => '×',
+    }
+}
+
+fn terminal_session_tab_width(session: &TerminalSessionTab<'_>) -> usize {
+    display_width(session.name, 1).saturating_add(2).saturating_add(usize::from(session.unread)).saturating_add(usize::from(session.active).saturating_mul(2))
+}
+
+fn terminal_session_tab_window_start(sessions: &[TerminalSessionTab<'_>], width: usize) -> usize {
+    let active = sessions.iter().position(|session| session.active).unwrap_or(0).min(sessions.len().saturating_sub(1));
+    let active_end = sessions
+        .iter()
+        .take(active.saturating_add(1))
+        .enumerate()
+        .fold(0_usize, |end, (index, session)| end.saturating_add(usize::from(index > 0)).saturating_add(terminal_session_tab_width(session)));
+    active_end.saturating_sub(width)
+}
+
+fn terminal_session_tab_text(sessions: &[TerminalSessionTab<'_>], width: usize) -> String {
+    let start = terminal_session_tab_window_start(sessions, width);
+    let capacity = sessions.iter().map(terminal_session_tab_width).sum::<usize>().saturating_add(sessions.len().saturating_sub(1));
+    let mut text = String::with_capacity(capacity);
+    for (index, session) in sessions.iter().enumerate() {
+        if index > 0 {
             text.push(' ');
         }
-        if tab.active {
+        if session.active {
             text.push('[');
         }
-        text.push(match tab.status {
-            AgentSidebarStatus::Starting => '◌',
-            AgentSidebarStatus::Idle => '○',
-            AgentSidebarStatus::Working => '●',
-            AgentSidebarStatus::Blocked => '!',
-            AgentSidebarStatus::Done => '✓',
-            AgentSidebarStatus::Exited => '×',
-        });
+        text.push(terminal_session_status_character(session.status));
         text.push(' ');
-        text.push_str(tab.name);
-        if tab.unread {
+        text.push_str(session.name);
+        if session.unread {
             text.push('*');
         }
-        if tab.active {
+        if session.active {
             text.push(']');
         }
     }
-    if text.is_empty() {
-        text.push_str("◌ connecting to OMP ACP…");
+    let mut visible = String::new();
+    let mut column = 0_usize;
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = display_width(grapheme, 1);
+        let end = column.saturating_add(grapheme_width);
+        if end > start && column < start.saturating_add(width) {
+            visible.push_str(grapheme);
+        }
+        column = end;
+        if column >= start.saturating_add(width) {
+            break;
+        }
     }
-    text
+    visible
 }
 
-fn agent_sidebar_history_rows(lines: &[AgentSidebarLine<'_>], width: usize, tab_width: usize, needed_rows: usize) -> Vec<(String, AgentSidebarLineKind)> {
-    let mut reversed = Vec::with_capacity(needed_rows.min(256));
-    'history: for line in lines.iter().rev() {
-        let prefix = match line.kind {
-            AgentSidebarLineKind::User => "you › ",
-            AgentSidebarLineKind::Agent => "omp › ",
-            AgentSidebarLineKind::Thought => "    ",
-            AgentSidebarLineKind::Tool => "tool› ",
-            AgentSidebarLineKind::System => " ·  ",
-        };
-        let mut line_rows = Vec::new();
-        for (index, source) in line.text.split('\n').enumerate() {
-            let text = if index == 0 { format!("{prefix}{source}") } else { format!("    {source}") };
-            let wrapped = wrap_popup_text(&text, width.max(1), tab_width);
-            if wrapped.is_empty() {
-                line_rows.push((String::new(), line.kind));
-            } else {
-                line_rows.extend(wrapped.into_iter().map(|row| (row.text, line.kind)));
-            }
+/// Resolves a click in the visible native-terminal session strip. This uses
+/// the same active-tab windowing as the renderer so a click never leaks into
+/// the selected terminal application.
+pub fn terminal_session_tab_at(sessions: &[TerminalSessionTab<'_>], width: usize, column: usize) -> Option<usize> {
+    let start = terminal_session_tab_window_start(sessions, width);
+    let target = start.saturating_add(column);
+    let mut segment_start = 0_usize;
+    for (index, session) in sessions.iter().enumerate() {
+        if index > 0 {
+            segment_start = segment_start.saturating_add(1);
         }
-        for row in line_rows.into_iter().rev() {
-            reversed.push(row);
-            if reversed.len() >= needed_rows {
-                break 'history;
-            }
+        let segment_end = segment_start.saturating_add(terminal_session_tab_width(session));
+        if (segment_start..segment_end).contains(&target) {
+            return Some(index);
         }
+        segment_start = segment_end;
     }
-    reversed.reverse();
-    reversed
-}
-
-fn agent_sidebar_replay_rows(
-    lines: &[AgentSidebarLine<'_>],
-    width: usize,
-    tab_width: usize,
-    skip_rows: usize,
-    visible_rows: usize,
-) -> Vec<(String, AgentSidebarLineKind)> {
-    if visible_rows == 0 {
-        return Vec::new();
-    }
-    let needed = skip_rows.saturating_add(visible_rows);
-    let mut rows = Vec::with_capacity(needed.min(256));
-    'replay: for line in lines {
-        let prefix = match line.kind {
-            AgentSidebarLineKind::User => "prompt› ",
-            AgentSidebarLineKind::Agent => "agent › ",
-            AgentSidebarLineKind::Thought => "why   › ",
-            AgentSidebarLineKind::Tool => "change› ",
-            AgentSidebarLineKind::System => " ·  ",
-        };
-        for (index, source) in line.text.split('\n').enumerate() {
-            let text = if index == 0 { format!("{prefix}{source}") } else { format!("        {source}") };
-            let wrapped = wrap_popup_text(&text, width.max(1), tab_width);
-            if wrapped.is_empty() {
-                rows.push((String::new(), line.kind));
-            } else {
-                for row in wrapped {
-                    rows.push((row.text, line.kind));
-                    if rows.len() >= needed {
-                        break 'replay;
-                    }
-                }
-            }
-            if rows.len() >= needed {
-                break 'replay;
-            }
-        }
-    }
-    rows.into_iter().skip(skip_rows).collect()
-}
-
-fn agent_sidebar_composer_rows(composer: &str, width: usize, tab_width: usize, maximum_rows: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    for line in composer.split('\n') {
-        let text = format!("› {line}");
-        let wrapped = wrap_popup_text(&text, width.max(1), tab_width);
-        if wrapped.is_empty() {
-            rows.push("› ".to_owned());
-        } else {
-            rows.extend(wrapped.into_iter().map(|row| row.text));
-        }
-    }
-    if rows.len() > maximum_rows {
-        rows.drain(..rows.len() - maximum_rows);
-    }
-    rows
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3399,16 +3419,24 @@ impl<'a> DecorationResolver<'a> {
     }
 }
 
-fn prepend_line_numbers(
-    rows: &mut [CellRow],
-    row_lines: &[Option<usize>],
+#[derive(Clone, Copy)]
+struct LineNumberRender {
     cursor_line: usize,
     width: usize,
     relative: bool,
-    line_decorations: &[LineDecoration],
-) {
+    marquee_phase: usize,
+}
+
+fn prepend_line_numbers(rows: &mut [CellRow], row_lines: &[Option<usize>], render: LineNumberRender, line_decorations: &[LineDecoration]) {
     for (index, row) in rows.iter_mut().enumerate() {
-        let prefix = line_number_prefix(row_lines.get(index).copied().flatten(), cursor_line, width, relative, line_decorations);
+        let prefix = line_number_prefix_at_phase(
+            row_lines.get(index).copied().flatten(),
+            render.cursor_line,
+            render.width,
+            render.relative,
+            render.marquee_phase,
+            line_decorations,
+        );
         let prefix_len = prefix.cells.len();
         row.cells.reserve(prefix_len);
         row.cells.extend(prefix.cells);
@@ -3416,23 +3444,27 @@ fn prepend_line_numbers(
     }
 }
 
-fn replace_line_number(
-    row: &mut CellRow,
-    logical_line: usize,
-    cursor_line: usize,
-    width: usize,
-    relative: bool,
-    line_decorations: &[LineDecoration],
-    theme: EditorTheme,
-) {
-    let mut prefix = line_number_prefix(Some(logical_line), cursor_line, width, relative, line_decorations);
+fn replace_line_number(row: &mut CellRow, logical_line: usize, render: LineNumberRender, line_decorations: &[LineDecoration], theme: EditorTheme) {
+    let mut prefix = line_number_prefix_at_phase(Some(logical_line), render.cursor_line, render.width, render.relative, render.marquee_phase, line_decorations);
     apply_theme_to_rows(std::slice::from_mut(&mut prefix), theme);
     for (target, replacement) in row.cells.iter_mut().zip(prefix.cells) {
         *target = replacement;
     }
 }
 
+#[cfg(test)]
 fn line_number_prefix(logical_line: Option<usize>, cursor_line: usize, width: usize, relative: bool, line_decorations: &[LineDecoration]) -> CellRow {
+    line_number_prefix_at_phase(logical_line, cursor_line, width, relative, 0, line_decorations)
+}
+
+fn line_number_prefix_at_phase(
+    logical_line: Option<usize>,
+    cursor_line: usize,
+    width: usize,
+    relative: bool,
+    marquee_phase: usize,
+    line_decorations: &[LineDecoration],
+) -> CellRow {
     let style = CellStyle::default().with_foreground(CellColor::Theme(CatppuccinColor::Overlay1));
     let mut cells = vec![Cell { grapheme: single_byte_grapheme(b' '), width: 1, style }; width];
     if let Some(line) = logical_line {
@@ -3443,7 +3475,7 @@ fn line_number_prefix(logical_line: Option<usize>, cursor_line: usize, width: us
             }
             return CellRow { cells };
         }
-        let mut number = if relative && line != cursor_line { line.abs_diff(cursor_line) } else { line.saturating_add(1) };
+        let mut number = line_number_value(line, cursor_line, relative);
         let mut reversed = [0_u8; 20];
         let mut digits = 0;
         loop {
@@ -3456,13 +3488,49 @@ fn line_number_prefix(logical_line: Option<usize>, cursor_line: usize, width: us
         }
         let field = width.saturating_sub(1);
         let visible_digits = digits.min(field);
-        let hidden_digits = digits.saturating_sub(visible_digits);
         let padding = field.saturating_sub(visible_digits);
-        for (offset, digit) in reversed[..digits].iter().rev().copied().skip(hidden_digits).enumerate() {
+        let window_start = marquee_window_start(digits, field, marquee_phase);
+        for (offset, digit) in reversed[..digits].iter().rev().copied().skip(window_start).take(visible_digits).enumerate() {
             cells[padding + offset].grapheme = single_byte_grapheme(digit);
         }
     }
     CellRow { cells }
+}
+
+const fn line_number_value(line: usize, cursor_line: usize, relative: bool) -> usize {
+    if relative && line != cursor_line { line.abs_diff(cursor_line) } else { line.saturating_add(1) }
+}
+
+const fn decimal_digit_count(mut number: usize) -> usize {
+    let mut digits = 1;
+    while number >= 10 {
+        number /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+const fn marquee_window_start(digits: usize, field: usize, phase: usize) -> usize {
+    let travel = digits.saturating_sub(field);
+    if travel == 0 {
+        return 0;
+    }
+    const EDGE_PAUSE_STEPS: usize = 2;
+    let cycle = EDGE_PAUSE_STEPS.saturating_mul(2).saturating_add(travel.saturating_mul(2));
+    let mut step = phase % cycle;
+    if step < EDGE_PAUSE_STEPS {
+        return 0;
+    }
+    step -= EDGE_PAUSE_STEPS;
+    if step < travel {
+        return step + 1;
+    }
+    step -= travel;
+    if step < EDGE_PAUSE_STEPS {
+        return travel;
+    }
+    step -= EDGE_PAUSE_STEPS;
+    travel.saturating_sub(step + 1)
 }
 
 fn logical_line_range(text: &FrameText, line: usize) -> Range<usize> {
@@ -3966,9 +4034,16 @@ pub fn diff_into(previous: Option<&DesiredGrid>, desired: &DesiredGrid, update: 
         }
     } else if let Some(previous) = previous {
         for row_index in 0..desired.height {
-            let row = desired.rows.get(row_index).cloned().unwrap_or_default();
-            if previous.rows.get(row_index) != Some(&row) {
-                update.rows.push((row_index, row));
+            if let Some(row) = desired.rows.get(row_index) {
+                let unchanged = previous.rows.get(row_index).is_some_and(|old| Arc::ptr_eq(old, row) || old == row);
+                if !unchanged {
+                    update.rows.push((row_index, Arc::clone(row)));
+                }
+            } else {
+                let row = Arc::default();
+                if previous.rows.get(row_index) != Some(&row) {
+                    update.rows.push((row_index, row));
+                }
             }
         }
     }
@@ -4062,7 +4137,7 @@ mod tests {
         let column = layout.terminal_sidebar_column().expect("sidebar geometry");
         let harness_style = CellStyle::rgb(RgbColor::new(240, 10, 20), RgbColor::new(10, 20, 120)).with_bold();
         let harness_rows = vec![CellRow { cells: vec![Cell { grapheme: "界".into(), width: 2, style: harness_style }] }];
-        let grid = layout.apply_terminal_sidebar(grid, TerminalSidebar { rows: &harness_rows, cursor: (2, 0), focused: true });
+        let grid = layout.apply_terminal_sidebar(grid, TerminalSidebar { rows: &harness_rows, cursor: (2, 0), focused: true, sessions: &[] });
         let mut display_column = 0;
         let harness_cell = grid.rows[0]
             .cells
@@ -4078,6 +4153,20 @@ mod tests {
         assert_eq!(harness_cell.style, harness_style);
         assert_eq!(grid.cursor, (column + 3, 0));
         assert_eq!(grid.rows[0].cells.iter().map(|cell| usize::from(cell.width)).sum::<usize>(), 80);
+    }
+
+    #[test]
+    fn terminal_session_strip_keeps_the_active_session_visible_and_clickable() {
+        let sessions = [
+            TerminalSessionTab { name: "A1", status: TerminalSessionStatus::Working, active: false, unread: false },
+            TerminalSessionTab { name: "A2", status: TerminalSessionStatus::Done, active: false, unread: true },
+            TerminalSessionTab { name: "A3", status: TerminalSessionStatus::Idle, active: true, unread: false },
+        ];
+        let text = terminal_session_tab_text(&sessions, 12);
+        assert!(text.contains("[○ A3]"));
+        let active_byte = text.find("A3").expect("active label");
+        let active_column = display_width(&text[..active_byte], 1);
+        assert_eq!(terminal_session_tab_at(&sessions, 12, active_column), Some(2));
     }
 
     #[test]
@@ -4212,9 +4301,10 @@ mod tests {
         let base = layout.desired_editor_grid(&EngineFrame::new("underlying editor", 0), "NORMAL", None);
         let picker = PickerOverlay {
             title: "Jumplist".into(),
-            rows: vec![MenuOverlayRow { label: "src/main.rs:1:7".into(), detail: "language-server location".into(), source: None }],
+            rows: vec![MenuOverlayRow { label: "src/main.rs".into(), detail: "".into(), source: None }],
             preview_title: "src/main.rs".into(),
             preview: "alpha target omega".into(),
+            preview_line_numbers: true,
             preview_decorations: vec![
                 DecorationSpan::new(
                     0..5,
@@ -4236,25 +4326,54 @@ mod tests {
         };
         let geometry = layout.picker_geometry();
         let preview_column = geometry.column + 2 + geometry.result_width;
+        let text_column = preview_column + 5;
 
         let grid = layout.apply_picker_overlay(base, &picker);
         let row = &grid.rows[geometry.content_start];
 
+        assert_eq!(row.cells[preview_column..text_column].iter().map(|cell| cell.grapheme.as_str()).collect::<String>(), "   1 ");
         assert_eq!(
-            row.cells[preview_column].style.foreground,
+            row.cells[text_column].style.foreground,
             Some(CellColor::Rgb(CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha).color(CatppuccinColor::Green)))
         );
         assert_eq!(
-            row.cells[preview_column].style.background,
+            row.cells[text_column].style.background,
             Some(CellColor::Rgb(CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha).color(CatppuccinColor::Mantle)))
         );
-        for cell in &row.cells[preview_column + 6..preview_column + 12] {
+        for cell in &row.cells[text_column + 6..text_column + 12] {
             assert_eq!(cell.style.background, Some(CellColor::Rgb(CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha).color(CatppuccinColor::Surface0))));
         }
         assert_eq!(
-            row.cells[preview_column + 12].style.background,
+            row.cells[text_column + 12].style.background,
             Some(CellColor::Rgb(CatppuccinPalette::for_flavor(CatppuccinFlavor::Mocha).color(CatppuccinColor::Mantle)))
         );
+    }
+
+    #[test]
+    fn location_preview_owns_line_numbers_and_scrolls_a_long_title_to_its_right_edge() {
+        let mut layout = ViewportLayout::new(80, 20);
+        let base = layout.desired_editor_grid(&EngineFrame::new("underlying editor", 0), "NORMAL", None);
+        let picker = PickerOverlay {
+            title: "Jumplist".into(),
+            rows: vec![MenuOverlayRow { label: "src/editor.rs".into(), detail: "".into(), source: None }],
+            preview_title: "a/very/long/workspace/path/whose/end/must/remain/visible/editor.rs".into(),
+            preview: "first\nsecond\nthird".into(),
+            preview_line_numbers: true,
+            footer: "enter open".into(),
+            ..PickerOverlay::default()
+        };
+        let geometry = layout.picker_geometry();
+        let preview_column = geometry.column + 2 + geometry.result_width;
+
+        let grid = layout.apply_picker_overlay(base, &picker);
+
+        assert!(grid.rows[geometry.row + 1].text().contains("visible/editor.rs "));
+        assert!(!grid.rows[geometry.row + 1].text().contains("a/very/long"));
+        let first = &grid.rows[geometry.content_start].cells;
+        let second = &grid.rows[geometry.content_start + 1].cells;
+        assert_eq!(first[preview_column..preview_column + 5].iter().map(|cell| cell.grapheme.as_str()).collect::<String>(), "   1 ");
+        assert_eq!(second[preview_column..preview_column + 5].iter().map(|cell| cell.grapheme.as_str()).collect::<String>(), "   2 ");
+        assert_eq!(first[preview_column + 5].grapheme.as_str(), "f");
     }
 
     #[test]
@@ -4398,14 +4517,14 @@ mod tests {
     }
 
     #[test]
-    fn line_number_gutter_stays_fixed_and_scrolls_to_the_number_right_edge() {
+    fn line_number_gutter_stays_fixed_while_an_oversized_number_marquees() {
         let text = FrameText::from("x\n".repeat(10_000));
         let mut layout = ViewportLayout::new(20, 2);
         layout.configure_dotfile_profile();
         layout.top_line = 10_000;
 
         let grid = layout.desired_grid(&EngineFrame::new(text.clone(), text.len()));
-        assert!(grid.rows[0].text().starts_with("01 "));
+        assert!(grid.rows[0].text().starts_with("10 "));
         assert_eq!(grid.cursor, (3, 0));
     }
 
@@ -4417,10 +4536,18 @@ mod tests {
         layout.configure_dotfile_profile();
         layout.top_line = 99;
 
-        let grid = layout.desired_grid(&EngineFrame::new(text, cursor));
+        let frame = EngineFrame::new(text, cursor);
+        let first = layout.desired_grid(&frame);
 
-        assert!(grid.rows[0].text().starts_with("00 line one hundred"));
-        assert_eq!(grid.cursor, (3, 0));
+        assert!(first.rows[0].text().starts_with("10 line one hundred"));
+        assert_eq!(first.cursor, (3, 0));
+        assert!(layout.line_number_marquee_active());
+        assert!(!layout.advance_line_number_marquee(), "the marquee pauses at its left edge");
+        assert!(layout.advance_line_number_marquee());
+
+        let second = layout.desired_grid(&frame);
+        assert!(second.rows[0].text().starts_with("00 line one hundred"));
+        assert_eq!(second.cursor, (3, 0));
     }
 
     #[test]
@@ -4447,15 +4574,19 @@ mod tests {
     }
 
     #[test]
-    fn oversized_line_numbers_scroll_horizontally_inside_the_fixed_field() {
-        let last_four_digits = line_number_prefix(Some(12_344), 12_344, 5, false, &[]);
-        assert_eq!(last_four_digits.text(), "2345 ");
+    fn oversized_line_numbers_marquee_across_the_entire_number_and_back() {
+        let frames = (0..10).map(|phase| line_number_prefix_at_phase(Some(12_344), 12_344, 3, false, phase, &[]).text()).collect::<Vec<_>>();
+        assert_eq!(frames, ["12 ", "12 ", "23 ", "34 ", "45 ", "45 ", "45 ", "34 ", "23 ", "12 "]);
 
-        let crossing = line_number_prefix(Some(9_999), 9_999, 5, false, &[]);
-        assert_eq!(crossing.text(), "0000 ");
+        let crossing_start = line_number_prefix(Some(9_999), 9_999, 5, false, &[]);
+        let crossing_end = line_number_prefix_at_phase(Some(9_999), 9_999, 5, false, 2, &[]);
+        assert_eq!(crossing_start.text(), "1000 ");
+        assert_eq!(crossing_end.text(), "0000 ");
 
-        let oversized_relative_distance = line_number_prefix(Some(12_345), 0, 5, true, &[]);
-        assert_eq!(oversized_relative_distance.text(), "2345 ");
+        let relative_start = line_number_prefix(Some(12_345), 0, 5, true, &[]);
+        let relative_end = line_number_prefix_at_phase(Some(12_345), 0, 5, true, 2, &[]);
+        assert_eq!(relative_start.text(), "1234 ");
+        assert_eq!(relative_end.text(), "2345 ");
     }
 
     #[test]
@@ -4868,91 +4999,5 @@ mod tests {
         let only = Arc::new(vec![span(4..5, 3)]);
         let single = layout.compose_shared_decoration_layers(&[(buffer_id, vec![Arc::clone(&only)])]);
         assert!(Arc::ptr_eq(&only, &single[0].1));
-    }
-
-    #[test]
-    fn native_agent_sidebar_exposes_independent_state_follow_and_composer() {
-        let mut layout = ViewportLayout::new(80, 12);
-        let grid = DesiredGrid {
-            epoch: 1,
-            width: 80,
-            height: 12,
-            rows: (0..12).map(|_| Arc::new(CellRow::default())).collect(),
-            cursor: (0, 0),
-            raster_layers: RasterLayers::default(),
-        };
-        let tabs = [
-            AgentSidebarTab { name: "A1", status: AgentSidebarStatus::Working, active: true, unread: false },
-            AgentSidebarTab { name: "A2", status: AgentSidebarStatus::Done, active: false, unread: true },
-        ];
-        let lines = [
-            AgentSidebarLine { kind: AgentSidebarLineKind::User, text: "check the parser" },
-            AgentSidebarLine { kind: AgentSidebarLineKind::Tool, text: "Edit src/lib.rs" },
-            AgentSidebarLine { kind: AgentSidebarLineKind::Agent, text: "Tests pass." },
-        ];
-        let rendered = layout.apply_agent_sidebar(
-            grid,
-            AgentSidebar {
-                tabs: &tabs,
-                title: "Parser review",
-                lines: &lines,
-                composer: "review\nbenchmarks",
-                scroll_rows: 0,
-                follow: true,
-                replay_position: None,
-                focused: true,
-            },
-        );
-        let text = rendered.text();
-        assert!(text.contains("[● A1]"));
-        assert!(text.contains("✓ A2*"));
-        assert!(text.contains("Parser review"));
-        assert!(text.contains("follow:on"));
-        assert!(text.contains("you › check the parser"));
-        assert!(text.contains("tool› Edit src/lib.rs"));
-        assert!(text.contains("› review"));
-        assert!(text.contains("› benchmarks"));
-        assert_eq!(rendered.cursor.1, 11);
-    }
-
-    #[test]
-    fn native_agent_replay_starts_with_prompt_reason_and_change() {
-        let mut layout = ViewportLayout::new(96, 14);
-        let grid = DesiredGrid {
-            epoch: 1,
-            width: 96,
-            height: 14,
-            rows: (0..14).map(|_| Arc::new(CellRow::default())).collect(),
-            cursor: (0, 0),
-            raster_layers: RasterLayers::default(),
-        };
-        let tabs = [AgentSidebarTab { name: "A1", status: AgentSidebarStatus::Done, active: true, unread: true }];
-        let lines = [
-            AgentSidebarLine { kind: AgentSidebarLineKind::User, text: "fix cursor ownership" },
-            AgentSidebarLine { kind: AgentSidebarLineKind::System, text: "replay 2 of 2 · change · completed" },
-            AgentSidebarLine { kind: AgentSidebarLineKind::System, text: "why" },
-            AgentSidebarLine { kind: AgentSidebarLineKind::Thought, text: "the viewport follows the active cursor" },
-            AgentSidebarLine { kind: AgentSidebarLineKind::Tool, text: "Edit cursor projection" },
-            AgentSidebarLine { kind: AgentSidebarLineKind::Tool, text: "@@ -1,1 +1,1 @@\n-old\n+new" },
-        ];
-        let rendered = layout.apply_agent_sidebar(
-            grid,
-            AgentSidebar {
-                tabs: &tabs,
-                title: "Cursor task",
-                lines: &lines,
-                composer: "",
-                scroll_rows: 0,
-                follow: true,
-                replay_position: Some((2, 2)),
-                focused: true,
-            },
-        );
-        let text = rendered.text();
-        assert!(text.contains("replay 2/2"));
-        assert!(text.contains("prompt› fix cursor ownership"));
-        assert!(text.contains("why   › the viewport follows"));
-        assert!(text.contains("change› Edit cursor projection"));
-        assert!(text.contains("-old"));
     }
 }

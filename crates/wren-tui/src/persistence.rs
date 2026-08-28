@@ -282,15 +282,27 @@ pub(super) fn save_undo_state(buffer: &mut BufferState) -> Result<()> {
     replace_file(&path, contents)
 }
 
+fn create_private_state_directory(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(directory).with_context(|| format!("create {}", directory.display()))?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).with_context(|| format!("make {} private", directory.display()))
+}
+
 #[cfg(not(test))]
 fn replace_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
     let directory = path.parent().ok_or_else(|| anyhow!("state path has no parent"))?;
-    std::fs::create_dir_all(directory).with_context(|| format!("create {}", directory.display()))?;
-    let mut name = path.file_name().ok_or_else(|| anyhow!("state path has no file name"))?.to_os_string();
-    name.push(".tmp");
-    let temporary = path.with_file_name(name);
-    std::fs::write(&temporary, contents).with_context(|| format!("write {}", temporary.display()))?;
-    std::fs::rename(&temporary, path).with_context(|| format!("replace {}", path.display()))
+    create_private_state_directory(directory)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).with_context(|| format!("create temporary state file in {}", directory.display()))?;
+    temporary.write_all(contents.as_ref()).with_context(|| format!("write {}", path.display()))?;
+    temporary.as_file().sync_all().with_context(|| format!("sync {}", path.display()))?;
+    temporary.persist(path).map_err(|error| error.error).with_context(|| format!("replace {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("make {} private", path.display()))?;
+    std::fs::File::open(directory).and_then(|directory| directory.sync_all()).with_context(|| format!("sync {}", directory.display()))
 }
 
 pub(super) enum MutationMessage {
@@ -326,8 +338,8 @@ impl PersistenceWorker<MutationMessage> {
             let root = client_state_directory()?;
             (root.join("sessions").join(&workspace_key), root.join("outbox").join(workspace_key))
         };
-        std::fs::create_dir_all(&session_directory).with_context(|| format!("create durable session directory {}", session_directory.display()))?;
-        std::fs::create_dir_all(&outbox_directory).with_context(|| format!("create durable outbox directory {}", outbox_directory.display()))?;
+        create_private_state_directory(&session_directory).with_context(|| format!("create durable session directory {}", session_directory.display()))?;
+        create_private_state_directory(&outbox_directory).with_context(|| format!("create durable outbox directory {}", outbox_directory.display()))?;
         let authority = SessionAuthority::open(SessionJournal::in_directory(session_directory), SessionId::new(1))?;
         let outbox = MutationOutbox::in_directory(outbox_directory);
         Self::spawn(
@@ -599,7 +611,7 @@ fn persist_wal_frame(wal: &LocalWal, frame: PendingWalFrame) -> Result<()> {
     if *blake3::hash(text.as_bytes()).as_bytes() == base_hash {
         wal.clear()?;
     } else {
-        wal.append(&RecoveredState { base_hash, revision, text: text.to_string(), cursor })?;
+        wal.checkpoint(&RecoveredState { base_hash, revision, text: text.to_string(), cursor })?;
     }
     Ok(())
 }

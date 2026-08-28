@@ -67,6 +67,7 @@ struct LspWorkerMessage {
 pub(super) struct LspWorker {
     sender: Option<mpsc::SyncSender<LspWorkerMessage>>,
     join: Option<JoinHandle<()>>,
+    cancellation: Arc<AtomicBool>,
 }
 
 impl LspWorker {
@@ -87,10 +88,15 @@ impl LspWorker {
         })
         .context("spawn LSP broker")?;
         started.recv().context("start LSP broker")?;
-        Ok(Self { sender: Some(sender), join: Some(join) })
+        Ok(Self { sender: Some(sender), join: Some(join), cancellation: Arc::new(AtomicBool::new(false)) })
+    }
+
+    pub(super) fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancellation)
     }
 
     pub(super) fn try_submit(&self, work: impl FnOnce() -> LspCompletion + Send + 'static) -> Result<mpsc::Receiver<LspCompletion>> {
+        self.cancellation.store(false, Ordering::Release);
         let (result, receiver) = mpsc::sync_channel(1);
         self.sender
             .as_ref()
@@ -103,6 +109,7 @@ impl LspWorker {
 
 impl Drop for LspWorker {
     fn drop(&mut self) {
+        self.cancellation.store(true, Ordering::Release);
         self.sender.take();
         join_worker_thread(&mut self.join);
     }

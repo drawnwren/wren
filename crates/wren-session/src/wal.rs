@@ -41,12 +41,12 @@ impl LocalWal {
         self.records.path()
     }
 
-    pub fn append(&self, state: &RecoveredState) -> Result<(), WalError> {
-        self.records.append(state)
+    pub fn checkpoint(&self, state: &RecoveredState) -> Result<(), WalError> {
+        self.records.replace(state)
     }
 
     pub fn recover_latest(&self) -> Result<Option<RecoveredState>, WalError> {
-        self.records.recover().map(|records: Vec<RecoveredState>| records.into_iter().next_back())
+        self.records.recover_latest()
     }
 
     pub fn clear(&self) -> Result<(), WalError> {
@@ -76,16 +76,32 @@ mod tests {
     fn recovers_last_complete_synced_record() {
         let directory = tempdir().expect("temporary directory");
         let wal = LocalWal::in_directory(directory.path(), b"document");
-        wal.append(&state(1, "one")).expect("first append");
-        wal.append(&state(2, "two")).expect("second append");
+        wal.checkpoint(&state(1, "one")).expect("first append");
+        let first_checkpoint_bytes = fs::metadata(wal.path()).expect("first checkpoint metadata").len();
+        wal.checkpoint(&state(2, "two")).expect("second append");
         assert_eq!(wal.recover_latest().expect("recover"), Some(state(2, "two")));
+        let compacted_bytes = fs::metadata(wal.path()).expect("compacted WAL metadata").len();
+        assert!(compacted_bytes <= first_checkpoint_bytes.saturating_add(16), "checkpoint WAL must replace rather than accumulate records");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_checkpoint_and_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempdir().expect("temporary directory");
+        let state_directory = directory.path().join("private").join("wal");
+        let wal = LocalWal::in_directory(&state_directory, b"document");
+        wal.checkpoint(&state(1, "secret recovery text")).expect("checkpoint");
+        assert_eq!(fs::metadata(wal.path()).expect("WAL metadata").permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&state_directory).expect("state directory metadata").permissions().mode() & 0o777, 0o700);
     }
 
     #[test]
     fn ignores_a_torn_trailing_record_and_clear_is_idempotent() {
         let directory = tempdir().expect("temporary directory");
         let wal = LocalWal::in_directory(directory.path(), b"document");
-        wal.append(&state(1, "safe")).expect("append");
+        wal.checkpoint(&state(1, "safe")).expect("append");
         OpenOptions::new().append(true).open(wal.path()).expect("open").write_all(b"WRENWAL1\x40").expect("torn write");
         assert_eq!(wal.recover_latest().expect("recover"), Some(state(1, "safe")));
         wal.clear().expect("clear");
@@ -97,7 +113,7 @@ mod tests {
     fn detects_checksum_corruption() {
         let directory = tempdir().expect("temporary directory");
         let wal = LocalWal::in_directory(directory.path(), b"document");
-        wal.append(&state(1, "safe")).expect("append");
+        wal.checkpoint(&state(1, "safe")).expect("append");
         let mut bytes = fs::read(wal.path()).expect("read");
         let last = bytes.last_mut().expect("payload byte");
         *last ^= 1;

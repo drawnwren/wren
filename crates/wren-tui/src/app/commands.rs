@@ -16,6 +16,7 @@ const CUSTOM_EX_PLUGINS: &[CustomExPlugin] = &[
     CustomExPlugin { names: &["AvanteToggle"], execute: |app, _| app.toggle_agent_sidebar() },
     CustomExPlugin { names: &["Codex", "AvanteChat", "AvanteAsk"], execute: App::run_ai_prompt },
     CustomExPlugin { names: &["RustLsp"], execute: App::run_rust_lsp_command },
+    CustomExPlugin { names: &["Trust"], execute: |app, _| app.trust_workspace() },
 ];
 
 impl App {

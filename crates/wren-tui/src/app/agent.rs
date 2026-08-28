@@ -1,5 +1,8 @@
 use super::*;
 
+const AGENT_SESSION_HEADER_ROWS: usize = 1;
+const MAX_LIVE_AGENT_SESSIONS: usize = 32;
+
 impl App {
     /// Attach ACP as soon as the first buffer opens. `AcpClient::start` only
     /// creates a bounded worker; process startup and initialize happen there.
@@ -33,26 +36,24 @@ impl App {
         self.close_editor_popup();
         self.prompt = None;
         self.agent_sidebar_visible = true;
-        self.agent_terminal_mode = false;
         self.input_focus = InputFocus::Agent(AgentInputPrefix::None);
-        if self.agent_hub.sessions.is_empty() && !self.agent_hub.creating {
-            if self.agent_hub.initialized.is_some() {
-                self.new_agent_session()?;
-            } else {
-                self.agent_hub.create_when_ready = true;
-            }
+        if self.agent_hub.sessions.iter().all(|session| session.state == AgentRunState::Exited) {
+            self.new_agent_session()?;
         }
         self.resize_agent_terminal();
-        self.set_message("agents · Enter send · Shift-Enter newline · Tab switch · Ctrl-N new · Ctrl-R resume · Ctrl-B/E replay".to_owned())
+        self.set_message("OMP sessions · click strip or Ctrl-W n/p switch · Ctrl-W c new · Ctrl-W r resume · Ctrl-W b/e replay".to_owned())
     }
 
     #[cfg(test)]
     pub(super) fn open_agent_sidebar_in(&mut self, program: &str, arguments: &[&str]) -> Result<()> {
         self.close_editor_popup();
         let (rows, columns) = self.agent_terminal_dimensions();
-        self.agent_terminal = Some(PtySession::spawn_in(program, arguments, rows, columns, &self.root_workspace)?);
+        let terminal = PtySession::spawn_in(program, arguments, rows, columns, &self.root_workspace)?;
+        let name = format!("A{}", self.agent_hub.next_name.max(1));
+        self.agent_hub.next_name = self.agent_hub.next_name.max(1).saturating_add(1);
+        self.agent_hub.sessions.push(AgentSessionState::new(name.clone().into(), name, serde_json::Value::Null).with_terminal(terminal));
+        self.agent_hub.active = self.agent_hub.sessions.len().checked_sub(1);
         self.agent_sidebar_visible = true;
-        self.agent_terminal_mode = true;
         self.input_focus = InputFocus::Agent(AgentInputPrefix::None);
         Ok(())
     }
@@ -68,17 +69,26 @@ impl App {
     }
 
     fn new_agent_session(&mut self) -> Result<()> {
-        if self.agent_hub.creating {
-            return self.set_message("agent creation is already in progress".to_owned());
+        if self.agent_hub.sessions.len() >= MAX_LIVE_AGENT_SESSIONS {
+            return self.set_message(format!("agent session limit reached ({MAX_LIVE_AGENT_SESSIONS})"));
         }
-        let client = self.agent_hub.client.as_ref().ok_or_else(|| anyhow!("ACP agent is not attached"))?;
-        client.new_session(self.root_workspace.clone())?;
-        self.agent_hub.creating = true;
-        self.agent_hub.create_when_ready = false;
-        self.set_message("starting a new OMP agent…".to_owned())
+        let program = env::var("WREN_AGENT_TUI").unwrap_or_else(|_| "omp".to_owned());
+        let (rows, columns) = self.agent_terminal_dimensions();
+        let (terminal, observer) = self.spawn_observed_omp(&program, &[], rows, columns, &self.root_workspace)?;
+        let name = format!("A{}", self.agent_hub.next_name.max(1));
+        self.agent_hub.next_name = self.agent_hub.next_name.max(1).saturating_add(1);
+        let mut session =
+            AgentSessionState::new(name.clone().into(), name.clone(), serde_json::Value::Null).with_terminal(terminal).with_acp_observer(observer);
+        session.state = AgentRunState::Starting;
+        self.agent_hub.sessions.push(session);
+        self.agent_hub.active = self.agent_hub.sessions.len().checked_sub(1);
+        self.set_message(format!("{name} · OMP renderer attached · ACP observer starting"))
     }
 
     fn resume_recent_agent(&mut self) -> Result<()> {
+        if self.agent_hub.sessions.len() >= MAX_LIVE_AGENT_SESSIONS {
+            return self.set_message(format!("agent session limit reached ({MAX_LIVE_AGENT_SESSIONS})"));
+        }
         let session = self
             .agent_hub
             .stored_sessions
@@ -91,20 +101,37 @@ impl App {
         let Some(session) = session else {
             return self.set_message("no additional OMP history to resume".to_owned());
         };
-        let client = self.agent_hub.client.as_ref().ok_or_else(|| anyhow!("ACP agent is not attached"))?;
-        client.load_session(session.session_id.clone(), session.cwd.clone().unwrap_or_else(|| self.root_workspace.clone()))?;
-        // `session/load` replays history through `session/update` before its
-        // response is returned. Install the session first so those updates
-        // cannot race ahead of the native tab and disappear.
+        let program = env::var("WREN_AGENT_TUI").unwrap_or_else(|_| "omp".to_owned());
+        let (rows, columns) = self.agent_terminal_dimensions();
+        let arguments = ["--resume", session.session_id.as_ref()];
+        let directory = session.cwd.as_deref().unwrap_or(&self.root_workspace);
+        let (terminal, observer) = self.spawn_observed_omp(&program, &arguments, rows, columns, directory)?;
         let name = format!("A{}", self.agent_hub.next_name.max(1));
         self.agent_hub.next_name = self.agent_hub.next_name.max(1).saturating_add(1);
-        let mut live = AgentSessionState::new(session.session_id.clone(), name, serde_json::Value::Null);
+        let mut live = AgentSessionState::new(session.session_id.clone(), name, serde_json::Value::Null).with_terminal(terminal).with_acp_observer(observer);
         live.title = session.title.as_deref().unwrap_or("OMP session").to_owned();
         live.state = AgentRunState::Starting;
         self.agent_hub.sessions.push(live);
         self.agent_hub.active = self.agent_hub.sessions.len().checked_sub(1);
-        self.agent_hub.loading_sessions.insert(session.session_id.clone());
-        self.set_message(format!("loading {}…", session.title.as_deref().unwrap_or("OMP session")))
+        self.set_message(format!("resuming {} in OMP…", session.title.as_deref().unwrap_or("OMP session")))
+    }
+
+    pub(super) fn spawn_observed_omp(
+        &self,
+        program: &str,
+        arguments: &[&str],
+        rows: u16,
+        columns: u16,
+        directory: &Path,
+    ) -> Result<(PtySession, OmpAcpObserver)> {
+        let observer = OmpAcpObserver::start().context("start OMP ACP observer")?;
+        let extension_path = observer.extension_path().to_string_lossy().into_owned();
+        let socket_path = observer.socket_path().to_string_lossy().into_owned();
+        let mut observed_arguments: Vec<&str> = arguments.to_vec();
+        observed_arguments.extend(["--extension", extension_path.as_str()]);
+        let environment = BTreeMap::from([(<Box<str>>::from("WREN_OMP_ACP_SOCKET"), <Box<str>>::from(socket_path))]);
+        let terminal = PtySession::spawn_in_with_environment(program, &observed_arguments, rows, columns, directory, &environment)?;
+        Ok((terminal, observer))
     }
 
     fn submit_agent_prompt(&mut self) -> Result<()> {
@@ -113,19 +140,38 @@ impl App {
             return Ok(());
         }
         let index = self.agent_hub.active.ok_or_else(|| anyhow!("no active agent; press Ctrl-N to create one"))?;
-        let session_id = self.agent_hub.sessions[index].id.clone();
-        let client = self.agent_hub.client.as_ref().ok_or_else(|| anyhow!("ACP agent is not attached"))?;
-        client.prompt(session_id, prompt.clone())?;
+        self.begin_agent_rendered_replay(index);
         let session = &mut self.agent_hub.sessions[index];
-        session.replay.begin(&prompt, None);
-        session.append(AgentSidebarLineKind::User, &prompt);
+        let terminal = session.terminal.as_mut().ok_or_else(|| anyhow!("{} has no OMP terminal", session.name))?;
+        terminal.send_input(prompt.as_bytes())?;
+        terminal.send_input(b"\r")?;
         session.state = AgentRunState::Working;
         session.unread = false;
         let name = session.name.clone();
         self.agent_hub.composer.clear();
-        self.agent_hub.scroll_rows = 0;
-        self.agent_hub.follow = true;
         self.set_message(format!("{name} is working"))
+    }
+
+    pub(super) fn begin_agent_rendered_replay(&mut self, index: usize) {
+        let Some(frame) = self.agent_rendered_frame(index) else {
+            return;
+        };
+        let session = &mut self.agent_hub.sessions[index];
+        session.pending_replay_metadata.clear();
+        session.rendered_replay.begin(frame);
+    }
+
+    fn agent_rendered_frame(&self, index: usize) -> Option<AgentRenderedFrame> {
+        let terminal = self.agent_hub.sessions.get(index)?.terminal.as_ref()?;
+        let column = ViewportLayout::terminal_sidebar_column_for_size(self.viewport_columns, self.viewport_rows)?;
+        let columns = self.viewport_columns.saturating_sub(column.saturating_add(1));
+        let rows = self.terminal_surface_rows(terminal, self.viewport_rows.saturating_sub(AGENT_SESSION_HEADER_ROWS), columns);
+        let (cursor_row, cursor_column) = terminal.surface().cursor_position();
+        let bytes = rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .fold(0_usize, |total, cell| total.saturating_add(std::mem::size_of::<ViewCell>()).saturating_add(cell.grapheme.len()));
+        Some(AgentRenderedFrame { rows, cursor: (usize::from(cursor_column), usize::from(cursor_row)), bytes, acp: None })
     }
 
     fn switch_agent(&mut self, offset: isize) {
@@ -136,9 +182,17 @@ impl App {
         }
         let current = self.agent_hub.active.unwrap_or(0);
         let next = if offset.is_negative() { (current + count - (offset.unsigned_abs() % count)) % count } else { (current + offset.unsigned_abs()) % count };
-        self.agent_hub.active = Some(next);
-        self.agent_hub.scroll_rows = 0;
-        self.message = format!("{} · {}", self.agent_hub.sessions[next].name, agent_state_label(self.agent_hub.sessions[next].state));
+        self.activate_agent(next);
+    }
+
+    fn activate_agent(&mut self, index: usize) {
+        let Some(session) = self.agent_hub.sessions.get(index) else {
+            return;
+        };
+        let name = session.name.clone();
+        let state = session.state;
+        self.agent_hub.active = Some(index);
+        self.message = format!("{name} · {}", agent_state_label(state));
     }
 
     fn acknowledge_agent(&mut self) {
@@ -153,63 +207,10 @@ impl App {
         self.message = format!("{} acknowledged", session.name);
     }
 
-    fn cancel_active_agent(&mut self) -> Result<()> {
-        let Some(index) = self.agent_hub.active else {
-            return Ok(());
-        };
-        let session_id = self.agent_hub.sessions[index].id.clone();
-        let mut cancelled_permissions = Vec::new();
-        self.agent_hub.pending_permissions.retain(|permission| {
-            if permission.session_id == session_id {
-                cancelled_permissions.push(permission.request_id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        if let Some(client) = &self.agent_hub.client {
-            for request_id in cancelled_permissions {
-                client.respond(request_id, serde_json::json!({ "outcome": { "outcome": "cancelled" } }))?;
-            }
-        }
-        if let Some(client) = &self.agent_hub.client {
-            client.cancel(session_id)?;
-        }
-        self.agent_hub.sessions[index].state = AgentRunState::Idle;
-        self.set_message(format!("cancelled {}", self.agent_hub.sessions[index].name))
-    }
-
-    fn answer_agent_permission(&mut self, choice: usize) -> Result<bool> {
-        let Some(active_id) = self.agent_hub.active.and_then(|index| self.agent_hub.sessions.get(index)).map(|session| session.id.as_ref()) else {
-            return Ok(false);
-        };
-        let Some(permission_index) = self.agent_hub.pending_permissions.iter().position(|permission| permission.session_id.as_ref() == active_id) else {
-            return Ok(false);
-        };
-        let permission = &self.agent_hub.pending_permissions[permission_index];
-        let Some(option) = permission.options.get(choice) else {
-            return Ok(false);
-        };
-        let request_id = permission.request_id.clone();
-        let session_id = permission.session_id.clone();
-        let option_id = option.id.clone();
-        let option_name = option.name.clone();
-        let Some(client) = &self.agent_hub.client else {
-            return Ok(false);
-        };
-        client.respond(request_id, serde_json::json!({ "outcome": { "outcome": "selected", "optionId": option_id } }))?;
-        self.agent_hub.pending_permissions.remove(permission_index);
-        if let Some(session) = self.agent_hub.sessions.iter_mut().find(|session| session.id == session_id) {
-            session.state = AgentRunState::Working;
-            session.append(AgentSidebarLineKind::System, &format!("permission: {option_name}"));
-        }
-        self.message = format!("permission: {option_name}");
-        Ok(true)
-    }
-
     pub(super) fn poll_agent_terminal(&mut self) -> Result<bool> {
         let mut changed = false;
         let mut events = Vec::with_capacity(64);
+        let mut exits = Vec::new();
         if let Some(client) = &self.agent_hub.client {
             for _ in 0..256 {
                 match client.try_recv() {
@@ -222,13 +223,157 @@ impl App {
             changed = true;
             self.handle_agent_event(event)?;
         }
-        let (terminal_changed, exit) = crate::app_terminal::poll_pty(&mut self.agent_terminal)?;
-        changed |= terminal_changed;
-        if let Some(code) = exit {
-            self.agent_terminal_mode = false;
-            self.message = format!("OMP terminal exited with status {code}; ACP agents remain attached");
+        for index in 0..self.agent_hub.sessions.len() {
+            changed |= self.poll_omp_acp_observer(index)?;
+            let (terminal_changed, exit) = {
+                let terminal = &mut self.agent_hub.sessions[index].terminal;
+                crate::app_terminal::poll_pty(terminal)?
+            };
+            changed |= terminal_changed;
+            self.capture_pending_agent_replay(index, terminal_changed);
+            if self.agent_hub.sessions[index].pending_replay_metadata.is_empty() {
+                self.agent_hub.sessions[index].rendered_replay.finish_poll();
+            }
+            if let Some(code) = exit {
+                let session = &mut self.agent_hub.sessions[index];
+                session.state = AgentRunState::Exited;
+                session.unread = self.agent_hub.active != Some(index);
+                session.acp_observer = None;
+                session.pending_replay_metadata.clear();
+                session.rendered_replay.recording = false;
+                session.rendered_replay.finish_pending = false;
+                exits.push((index, code));
+            }
+        }
+        if !exits.is_empty() {
+            changed = true;
+            self.finish_exited_agent_sessions(&exits);
         }
         Ok(changed)
+    }
+
+    fn finish_exited_agent_sessions(&mut self, exits: &[(usize, u32)]) {
+        let active = self.agent_hub.active;
+        let active_exited = active.is_some_and(|active| exits.iter().any(|(index, _)| *index == active));
+        let active_exit = active.and_then(|active| exits.iter().find(|(index, _)| *index == active)).cloned();
+        let active_name = active_exit.map(|(index, _)| self.agent_hub.sessions[index].name.clone());
+
+        // A normal OMP exit is an explicit close. Abnormal exits retain their
+        // final renderer surface and replay so the failure can be inspected.
+        let clean: Vec<usize> = exits.iter().filter_map(|(index, code)| (*code == 0).then_some(*index)).collect();
+        for index in clean.iter().rev().copied() {
+            self.agent_hub.sessions.remove(index);
+        }
+
+        let mapped_position = active.map(|index| index.saturating_sub(clean.iter().filter(|removed| **removed < index).count()));
+        let mapped_active = active.filter(|index| !clean.contains(index)).and(mapped_position).filter(|index| *index < self.agent_hub.sessions.len());
+        self.agent_hub.active = mapped_active;
+
+        if active_exited {
+            let count = self.agent_hub.sessions.len();
+            let start = mapped_position.unwrap_or(0).min(count.saturating_sub(1));
+            self.agent_hub.active =
+                (0..count).map(|offset| (start + offset) % count).find(|index| self.agent_hub.sessions[*index].state != AgentRunState::Exited);
+        }
+
+        if let Some(index) = self.agent_hub.active {
+            let focused = self.agent_hub.sessions[index].name.clone();
+            if active_exited {
+                self.message = format!("{} exited · {focused} focused", active_name.as_deref().unwrap_or("agent"));
+            }
+            return;
+        }
+
+        self.input_focus = InputFocus::Editor;
+        if self.agent_hub.sessions.is_empty() {
+            self.agent_sidebar_visible = false;
+            self.message = format!("{} exited · agent pane closed", active_name.as_deref().unwrap_or("agent"));
+        } else {
+            self.agent_hub.active = mapped_active.or_else(|| mapped_position.map(|index| index.min(self.agent_hub.sessions.len() - 1))).or(Some(0));
+            self.message = active_exit.map_or_else(
+                || "no live agents · editor focused".to_owned(),
+                |(_, code)| {
+                    if code == 0 {
+                        format!("{} exited · no live agents · editor focused", active_name.as_deref().unwrap_or("agent"))
+                    } else {
+                        format!("{} exited with status {code} · editor focused", active_name.as_deref().unwrap_or("agent"))
+                    }
+                },
+            );
+        }
+    }
+
+    pub(super) fn capture_pending_agent_replay(&mut self, index: usize, terminal_changed: bool) {
+        let ready = {
+            let pending = &mut self.agent_hub.sessions[index].pending_replay_metadata;
+            if terminal_changed {
+                pending.len()
+            } else {
+                for event in pending.iter_mut() {
+                    event.polls_without_terminal_change = event.polls_without_terminal_change.saturating_add(1);
+                }
+                pending.iter().take_while(|event| event.polls_without_terminal_change >= 2).count()
+            }
+        };
+        if ready == 0 {
+            return;
+        }
+        let Some(frame) = self.agent_rendered_frame(index) else {
+            return;
+        };
+        let metadata: Vec<_> = self.agent_hub.sessions[index].pending_replay_metadata.drain(..ready).map(|pending| pending.metadata).collect();
+        for metadata in metadata {
+            let mut anchored = frame.clone();
+            anchored.acp = Some(metadata);
+            self.agent_hub.sessions[index].rendered_replay.capture(anchored);
+        }
+    }
+
+    fn poll_omp_acp_observer(&mut self, index: usize) -> Result<bool> {
+        let events = match self.agent_hub.sessions[index].acp_observer.as_mut() {
+            Some(observer) => match observer.poll() {
+                Ok(events) => events,
+                Err(error) => {
+                    self.agent_hub.sessions[index].acp_observer = None;
+                    self.record_debug_output(Severity::Error, &format!("OMP ACP observer: {error}"));
+                    return Ok(true);
+                }
+            },
+            None => return Ok(false),
+        };
+        let changed = !events.is_empty();
+        for event in events {
+            self.handle_omp_acp_event(index, event)?;
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn handle_omp_acp_event(&mut self, index: usize, event: OmpAcpBridgeEvent) -> Result<()> {
+        let Some(session) = self.agent_hub.sessions.get(index) else {
+            return Ok(());
+        };
+        let name = session.name.clone();
+        let active = self.agent_hub.active == Some(index);
+        let actor = event.actor.clone();
+        let is_main = actor.as_ref() == "main";
+        let location_path = event.paths.last().cloned().or_else(|| if event.kind.as_ref() == "session_start" { event.cwd.clone() } else { None });
+        let location = location_path.map(|path| AcpLocation { path, line: None });
+        let activity = omp_acp_activity(&event, location.as_ref());
+        update_omp_acp_session(&mut self.agent_hub.sessions[index], &event, is_main, active, &actor, &activity, location.as_ref());
+        if active && self.agent_sidebar_visible && !matches!(event.kind.as_ref(), "message_update" | "tool_update") {
+            let actor_label = if actor.as_ref() == "main" { "agent" } else { actor.as_ref() };
+            self.message = format!("{name} · ACP {actor_label} · {activity}");
+        }
+        if active
+            && self.agent_hub.follow
+            && self.agent_sidebar_visible
+            && self.input_focus.is_agent()
+            && matches!(event.kind.as_ref(), "tool_start" | "tool_update")
+            && let Some(location) = location
+        {
+            self.follow_agent_location(&location)?;
+        }
+        Ok(())
     }
 
     fn handle_agent_event(&mut self, event: AcpEvent) -> Result<()> {
@@ -279,9 +424,8 @@ impl App {
                     // It remains until Ctrl-A acknowledges it or a new prompt
                     // starts, matching Herdr's unseen-finished behavior.
                     session.unread = !cancelled;
-                    if let Some(reason) = stop_reason.filter(|reason| reason.as_ref() != "end_turn") {
-                        session.append(AgentSidebarLineKind::System, &format!("stopped: {reason}"));
-                    }
+                    session.rendered_replay.finish_after_poll();
+                    let _ = stop_reason;
                 }
             }
             AcpEvent::SessionUpdate { session_id, update } => self.handle_agent_session_update(&session_id, update)?,
@@ -317,28 +461,20 @@ impl App {
 
     fn handle_agent_protocol_error(&mut self, error: &str) {
         self.agent_hub.creating = false;
-        for session in &mut self.agent_hub.sessions {
-            if self.agent_hub.loading_sessions.contains(session.id.as_ref()) {
-                session.state = AgentRunState::Exited;
-            }
-        }
         self.agent_hub.loading_sessions.clear();
         self.record_debug_output(Severity::Error, &format!("ACP: {error}"));
-        if self.agent_sidebar_visible {
+        if self.agent_sidebar_visible && self.agent_hub.sessions.is_empty() {
             self.message = format!("ACP: {error}");
         }
     }
 
     fn handle_agent_exit(&mut self, code: Option<i32>) {
-        for session in &mut self.agent_hub.sessions {
-            session.state = AgentRunState::Exited;
-        }
         self.agent_hub.client = None;
         self.agent_hub.initialized = None;
         self.agent_hub.session_list_ready = false;
         self.agent_hub.creating = false;
         self.agent_hub.loading_sessions.clear();
-        if self.agent_sidebar_visible {
+        if self.agent_sidebar_visible && self.agent_hub.sessions.is_empty() {
             self.message = code.map_or_else(|| "ACP agent exited".to_owned(), |code| format!("ACP agent exited with status {code}"));
         }
     }
@@ -349,47 +485,29 @@ impl App {
         };
         let active = self.agent_hub.active == Some(index);
         let mut follow_location = None;
-        let root_workspace = &self.root_workspace;
         {
             let session = &mut self.agent_hub.sessions[index];
             match update {
-                AcpSessionUpdate::UserMessage { message_id, text } => {
-                    session.replay.observe_user_message(message_id, &text);
-                    session.append(AgentSidebarLineKind::User, &text);
-                }
-                AcpSessionUpdate::AgentMessage { message_id, text } => {
+                AcpSessionUpdate::AgentMessage { .. } => {
                     session.state = AgentRunState::Working;
-                    session.replay.append_message(AgentReplayStepKind::Response, message_id, "Agent response", &text);
-                    session.append(AgentSidebarLineKind::Agent, &text);
                 }
-                AcpSessionUpdate::Thought { message_id, text } => {
-                    session.replay.append_message(AgentReplayStepKind::Reasoning, message_id, "Reasoning", &text);
-                    session.append(AgentSidebarLineKind::Thought, &text);
-                }
-                AcpSessionUpdate::ToolCall { id, title, kind, status, evidence, locations } => {
+                AcpSessionUpdate::ToolCall { status, locations, .. } | AcpSessionUpdate::ToolCallUpdate { status, locations, .. } => {
                     session.state = tool_state(status.as_deref());
-                    session.append(AgentSidebarLineKind::Tool, &title);
                     follow_location = locations.last().cloned();
-                    let detail = agent_tool_evidence_text(root_workspace, &evidence);
-                    session.replay.upsert_tool(id, Some(&title), kind.as_deref(), status, &detail, follow_location.clone());
-                }
-                AcpSessionUpdate::ToolCallUpdate { id, title, kind, status, evidence, locations } => {
-                    session.state = tool_state(status.as_deref());
-                    if let Some(title) = title.as_deref() {
-                        session.append(AgentSidebarLineKind::Tool, title);
-                    }
-                    follow_location = locations.last().cloned();
-                    let detail = agent_tool_evidence_text(root_workspace, &evidence);
-                    session.replay.upsert_tool(id, title.as_deref(), kind.as_deref(), status, &detail, follow_location.clone());
                 }
                 AcpSessionUpdate::SessionInfo { title } => {
                     if let Some(title) = title {
                         session.title = title.to_string();
                     }
                 }
-                AcpSessionUpdate::CurrentMode { mode_id } => session.append(AgentSidebarLineKind::System, &format!("mode: {mode_id}")),
                 AcpSessionUpdate::ConfigOptions(options) => session.config_options = options,
-                AcpSessionUpdate::Plan(_) | AcpSessionUpdate::AvailableCommands(_) | AcpSessionUpdate::Usage(_) | AcpSessionUpdate::Other(_) => {}
+                AcpSessionUpdate::UserMessage { .. }
+                | AcpSessionUpdate::Thought { .. }
+                | AcpSessionUpdate::CurrentMode { .. }
+                | AcpSessionUpdate::Plan(_)
+                | AcpSessionUpdate::AvailableCommands(_)
+                | AcpSessionUpdate::Usage(_)
+                | AcpSessionUpdate::Other(_) => {}
             }
             if let Some(location) = follow_location.clone() {
                 session.pending_location = Some(location);
@@ -429,40 +547,11 @@ impl App {
                 }
             }
             "session/request_permission" => {
-                let session_id = request.params.get("sessionId").and_then(serde_json::Value::as_str).unwrap_or_default();
-                let title = request.params.get("toolCall").and_then(|tool| tool.get("title")).and_then(serde_json::Value::as_str).unwrap_or("Agent tool");
-                let options = request
-                    .params
-                    .get("options")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|option| {
-                        Some(AgentPermissionOption {
-                            id: option.get("optionId")?.as_str()?.into(),
-                            name: option.get("name").and_then(serde_json::Value::as_str).unwrap_or("Choose").into(),
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                if options.is_empty() {
-                    if let Some(client) = &self.agent_hub.client {
-                        client.respond(request.id, serde_json::json!({ "outcome": { "outcome": "cancelled" } }))?;
-                    }
-                    return Ok(());
+                // The interactive OMP process owns permission UI. The ACP
+                // sidecar is discovery-only and must never compete with it.
+                if let Some(client) = &self.agent_hub.client {
+                    client.respond(request.id, serde_json::json!({ "outcome": { "outcome": "cancelled" } }))?;
                 }
-                self.agent_hub.pending_permissions.push(AgentPermission {
-                    request_id: request.id,
-                    session_id: session_id.into(),
-                    title: title.into(),
-                    options,
-                });
-                if let Some(index) = self.agent_hub.sessions.iter().position(|session| session.id.as_ref() == session_id) {
-                    self.agent_hub.sessions[index].state = AgentRunState::Blocked;
-                    if self.agent_hub.active != Some(index) {
-                        self.agent_hub.sessions[index].unread = true;
-                    }
-                }
-                self.message = format!("{title}: choose permission 1-9 in the agent pane");
             }
             _ => {
                 if let Some(client) = &self.agent_hub.client {
@@ -504,296 +593,105 @@ impl App {
         path.strip_prefix(&self.root_workspace).unwrap_or(path)
     }
 
-    fn jump_to_agent_location(&mut self) -> Result<()> {
-        let location = self.agent_hub.active.and_then(|index| self.agent_hub.sessions[index].pending_location.clone());
-        if let Some(location) = location {
-            self.follow_agent_location(&location)
-        } else {
-            self.set_message("this agent has not published a source location".to_owned())
-        }
-    }
-
     fn move_agent_replay(&mut self, backwards: bool) -> Result<()> {
         let Some(index) = self.agent_hub.active else {
             return self.set_message("no active agent to replay".to_owned());
         };
-        let (moved, location, label) = {
+        let root_workspace = self.root_workspace.clone();
+        let (moved, label) = {
             let session = &mut self.agent_hub.sessions[index];
-            let moved = if backwards { session.replay.back() } else { session.replay.forward() };
-            let location = session.replay.current().and_then(|(_, step)| step.location.clone());
-            let label = session.replay.current().map_or_else(
+            let moved = if backwards { session.rendered_replay.back() } else { session.rendered_replay.forward() };
+            let label = session.rendered_replay.current().map_or_else(
                 || format!("{} live", session.name),
-                |(cursor, _)| format!("{} replay {}/{}", session.name, cursor.saturating_add(1), session.replay.steps.len()),
+                |(cursor, frame)| {
+                    let mut label = format!("{} OMP replay {}/{}", session.name, cursor.saturating_add(1), session.rendered_replay.frames.len());
+                    if let Some(acp) = &frame.acp {
+                        let actor = if acp.actor.as_ref() == "main" { "agent" } else { acp.actor.as_ref() };
+                        label.push_str(&format!(" · ACP {actor} · {}", acp.activity));
+                        if let Some(location) = &acp.location {
+                            let path = location.path.strip_prefix(&root_workspace).unwrap_or(&location.path);
+                            label.push_str(&format!(" · {}", path.display()));
+                        }
+                    }
+                    label
+                },
             );
-            (moved, location, label)
+            (moved, label)
         };
         if !moved {
-            return self.set_message(if backwards { "no ACP steps for this agent".to_owned() } else { label });
-        }
-        self.agent_hub.scroll_rows = 0;
-        if let Some(location) = location {
-            self.follow_agent_location(&location)?;
+            return self.set_message(if backwards { "no OMP-rendered frames for this agent".to_owned() } else { label });
         }
         self.set_message(label)
     }
 
     fn open_agent_terminal(&mut self) -> Result<()> {
-        let program = env::var("WREN_AGENT_TUI").unwrap_or_else(|_| "omp".to_owned());
-        let arguments = self
-            .agent_hub
-            .initialized
-            .as_ref()
-            .and_then(|initialized| initialized.auth_methods.iter().find(|method| !method.terminal_arguments.is_empty()))
-            .map_or_else(Vec::new, |method| method.terminal_arguments.iter().map(|argument| argument.to_string()).collect::<Vec<_>>());
-        if self.agent_terminal.as_ref().is_none_or(|terminal| terminal.exit_code().is_some()) {
-            let (rows, columns) = self.agent_terminal_dimensions();
-            let arguments = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-            self.agent_terminal = Some(PtySession::spawn_in(&program, &arguments, rows, columns, &self.root_workspace)?);
+        if self.agent_hub.sessions.is_empty() {
+            self.new_agent_session()?;
         }
-        self.agent_terminal_mode = true;
+        self.agent_sidebar_visible = true;
+        self.input_focus = InputFocus::Agent(AgentInputPrefix::None);
         self.resize_agent_terminal();
-        self.set_message("OMP terminal · Ctrl-W a returns to native agents · Ctrl-\\ Ctrl-N returns to editor".to_owned())
+        self.set_message(
+            "OMP sessions · click strip or Ctrl-W n/p switch · Ctrl-W c new · Ctrl-W r resume · Ctrl-W b/e replay · Ctrl-\\ Ctrl-N editor".to_owned(),
+        )
     }
 
     pub(super) fn apply_agent_sidebar(&self, layout: &mut ViewportLayout, grid: DesiredGrid) -> DesiredGrid {
         if !self.agent_sidebar_visible {
             return grid;
         }
-        if self.agent_terminal_mode {
-            let Some(terminal) = &self.agent_terminal else {
-                return grid;
-            };
-            let Some(column) = layout.terminal_sidebar_column() else {
-                return grid;
-            };
-            let columns = self.viewport_columns.saturating_sub(column.saturating_add(1));
-            let rows = self.terminal_surface_rows(terminal, self.viewport_rows, columns);
-            let (cursor_row, cursor_column) = terminal.surface().cursor_position();
-            return layout.apply_terminal_sidebar(
-                grid,
-                TerminalSidebar { rows: &rows, cursor: (usize::from(cursor_column), usize::from(cursor_row)), focused: self.input_focus.is_agent() },
-            );
-        }
-        let tabs = self
-            .agent_hub
-            .sessions
-            .iter()
-            .enumerate()
-            .map(|(index, session)| AgentSidebarTab {
-                name: &session.name,
-                status: session.state.sidebar(),
-                active: self.agent_hub.active == Some(index),
-                unread: session.unread,
-            })
-            .collect::<Vec<_>>();
-        let active_session = self.agent_hub.active.and_then(|index| self.agent_hub.sessions.get(index));
-        let replay_current = active_session.and_then(|session| session.replay.current().map(|(cursor, step)| (session, cursor, step)));
-        let replay_position = replay_current.map(|(session, cursor, _)| (cursor.saturating_add(1), session.replay.steps.len()));
-        let replay_label = replay_current.map(|(session, cursor, step)| {
-            let kind = match step.kind {
-                AgentReplayStepKind::Reasoning => "reasoning",
-                AgentReplayStepKind::Response => "response",
-                AgentReplayStepKind::Change => "change",
-                AgentReplayStepKind::Tool => "tool",
-            };
-            let status = step.status.as_deref().map_or_else(String::new, |status| format!(" · {status}"));
-            format!("replay {} of {} · {kind}{status}", cursor.saturating_add(1), session.replay.steps.len())
-        });
-        let replay_source = replay_current.and_then(|(_, _, step)| {
-            step.location.as_ref().map(|location| {
-                let path = location.path.strip_prefix(&self.root_workspace).unwrap_or(&location.path);
-                let suffix = location.line.map_or_else(String::new, |line| format!(":{line}"));
-                format!("source {}{suffix}", path.display())
-            })
-        });
-        let visible_history = self.viewport_rows.saturating_add(self.agent_hub.scroll_rows).saturating_add(1);
-        let mut lines = if let Some((session, _, step)) = replay_current {
-            let mut replay = Vec::with_capacity(7);
-            if !session.replay.prompt.is_empty() {
-                replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::User, text: session.replay.prompt.as_str() });
-            }
-            if let Some(label) = replay_label.as_deref() {
-                replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::System, text: label });
-            }
-            if !matches!(step.kind, AgentReplayStepKind::Reasoning)
-                && let Some(reason) = session.replay.current_reason()
-                && !reason.is_empty()
-            {
-                replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::System, text: "why" });
-                replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::Thought, text: reason });
-            }
-            match step.kind {
-                AgentReplayStepKind::Reasoning => replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::Thought, text: &step.detail }),
-                AgentReplayStepKind::Response => replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::Agent, text: &step.detail }),
-                AgentReplayStepKind::Change | AgentReplayStepKind::Tool => {
-                    replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::Tool, text: &step.title });
-                    if !step.detail.is_empty() {
-                        replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::Tool, text: &step.detail });
-                    }
-                }
-            }
-            if let Some(source) = replay_source.as_deref() {
-                replay.push(AgentSidebarLine { kind: AgentSidebarLineKind::System, text: source });
-            }
-            replay
-        } else {
-            active_session
-                .into_iter()
-                .flat_map(|session| session.transcript[session.transcript.len().saturating_sub(visible_history)..].iter())
-                .map(|line| AgentSidebarLine { kind: line.kind, text: line.text.as_str() })
-                .collect::<Vec<_>>()
+        let Some(session) = self.agent_hub.active.and_then(|index| self.agent_hub.sessions.get(index)) else {
+            return grid;
         };
-        let permission_line = self.agent_hub.pending_permissions.iter().find_map(|permission| {
-            let active_id = self.agent_hub.active.and_then(|index| self.agent_hub.sessions.get(index)).map(|session| session.id.as_ref());
-            (active_id == Some(permission.session_id.as_ref())).then(|| {
-                let choices =
-                    permission.options.iter().enumerate().map(|(index, option)| format!("{} {}", index + 1, option.name)).collect::<Vec<_>>().join(" · ");
-                format!("{} · {choices}", permission.title)
-            })
-        });
-        if let Some(permission) = permission_line.as_deref() {
-            lines.push(AgentSidebarLine { kind: AgentSidebarLineKind::System, text: permission });
+        let session_tabs = self.agent_session_tabs();
+        if let Some((_, frame)) = session.rendered_replay.current() {
+            return layout.apply_terminal_sidebar(grid, TerminalSidebar { rows: &frame.rows, cursor: frame.cursor, focused: false, sessions: &session_tabs });
         }
-        let title = active_session.map_or("", |session| session.title.as_str());
-        layout.apply_agent_sidebar(
+        let Some(terminal) = &session.terminal else {
+            return grid;
+        };
+        let Some(column) = layout.terminal_sidebar_column() else {
+            return grid;
+        };
+        let columns = self.viewport_columns.saturating_sub(column.saturating_add(1));
+        let rows = self.terminal_surface_rows(terminal, self.viewport_rows.saturating_sub(AGENT_SESSION_HEADER_ROWS), columns);
+        let (cursor_row, cursor_column) = terminal.surface().cursor_position();
+        layout.apply_terminal_sidebar(
             grid,
-            AgentSidebar {
-                tabs: &tabs,
-                title,
-                lines: &lines,
-                composer: &self.agent_hub.composer,
-                scroll_rows: self.agent_hub.scroll_rows,
-                follow: self.agent_hub.follow,
-                replay_position,
-                focused: self.input_focus.is_agent(),
+            TerminalSidebar {
+                rows: &rows,
+                cursor: (usize::from(cursor_column), usize::from(cursor_row)),
+                focused: self.input_focus.is_agent() && terminal.surface().scrollback() == 0,
+                sessions: &session_tabs,
             },
         )
     }
 
+    fn agent_session_tabs(&self) -> SmallVec<[TerminalSessionTab<'_>; 8]> {
+        self.agent_hub
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| TerminalSessionTab {
+                name: session.name.as_str(),
+                status: agent_terminal_session_status(session.state),
+                active: self.agent_hub.active == Some(index),
+                unread: session.unread,
+            })
+            .collect()
+    }
+
     pub(super) fn handle_agent_input(&mut self, input: TerminalInput) -> Result<()> {
-        if self.agent_terminal_mode {
-            return self.handle_agent_terminal_input(input);
-        }
-        match input {
-            TerminalInput::Resized(dimensions) => self.resize_terminal_to(dimensions),
-            TerminalInput::Paste(text) => self.agent_hub.composer.push_str(&text),
-            TerminalInput::Key(key) => self.handle_native_agent_key(key)?,
-            TerminalInput::Mouse { action: MouseAction::Scroll(lines), .. } => self.scroll_agent_output(lines),
-            TerminalInput::Mouse { action: MouseAction::Click, column, row } => self.select_agent_tab_at(column, row),
-            TerminalInput::Mouse { .. } | TerminalInput::Ignored => {}
-        }
-        Ok(())
-    }
-
-    fn handle_native_agent_key(&mut self, key: TerminalKey) -> Result<()> {
-        let InputFocus::Agent(prefix) = self.input_focus else { return Ok(()) };
-        self.input_focus = InputFocus::Agent(AgentInputPrefix::None);
-        if self.handle_native_agent_prefix(prefix, key)? {
-            return Ok(());
-        }
-        if key.alt() {
-            match key.code {
-                TerminalKeyCode::Left | TerminalKeyCode::Char('h' | 'H') => {
-                    self.move_agent_replay(true)?;
-                    return Ok(());
-                }
-                TerminalKeyCode::Right | TerminalKeyCode::Char('l' | 'L') => {
-                    self.move_agent_replay(false)?;
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-        if key.control()
-            && let TerminalKeyCode::Char(character) = key.code
-            && self.handle_native_agent_control(character)?
-        {
-            return Ok(());
-        }
-        match key.code {
-            TerminalKeyCode::Enter if key.shift() => self.agent_hub.composer.push('\n'),
-            TerminalKeyCode::Enter => self.submit_agent_prompt()?,
-            TerminalKeyCode::Backspace => {
-                self.agent_hub.composer.pop();
-            }
-            TerminalKeyCode::Tab if key.shift() => self.switch_agent(-1),
-            TerminalKeyCode::Tab => self.switch_agent(1),
-            TerminalKeyCode::PageUp => {
-                self.agent_hub.follow = false;
-                self.agent_hub.scroll_rows = if self.active_agent_replay_selected() {
-                    self.agent_hub.scroll_rows.saturating_sub(10)
-                } else {
-                    self.agent_hub.scroll_rows.saturating_add(10)
-                };
-            }
-            TerminalKeyCode::PageDown => {
-                self.agent_hub.scroll_rows = if self.active_agent_replay_selected() {
-                    self.agent_hub.scroll_rows.saturating_add(10)
-                } else {
-                    self.agent_hub.scroll_rows.saturating_sub(10)
-                };
-            }
-            TerminalKeyCode::End => {
-                self.agent_hub.scroll_rows = 0;
-                self.agent_hub.follow = true;
-            }
-            TerminalKeyCode::Escape => self.input_focus = InputFocus::Editor,
-            TerminalKeyCode::Char(digit @ '1'..='9') if !self.agent_hub.pending_permissions.is_empty() => {
-                let choice = digit.to_digit(10).and_then(|digit| usize::try_from(digit).ok()).unwrap_or(1).saturating_sub(1);
-                if !self.answer_agent_permission(choice)? {
-                    self.agent_hub.composer.push(digit);
-                }
-            }
-            TerminalKeyCode::Char(character) if !key.control() && !key.super_key() => self.agent_hub.composer.push(character),
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_native_agent_prefix(&mut self, prefix: AgentInputPrefix, key: TerminalKey) -> Result<bool> {
-        match prefix {
-            AgentInputPrefix::Window => {
-                self.handle_agent_window_key(key)?;
-                Ok(true)
-            }
-            AgentInputPrefix::TerminalEscape if key.control() && matches!(key.code, TerminalKeyCode::Char('n' | 'N')) => {
-                self.input_focus = InputFocus::Editor;
-                self.set_message("agents remain attached; click the pane to return".to_owned())?;
-                Ok(true)
-            }
-            AgentInputPrefix::TerminalEscape | AgentInputPrefix::None => Ok(false),
-        }
-    }
-
-    fn handle_native_agent_control(&mut self, character: char) -> Result<bool> {
-        match character.to_ascii_lowercase() {
-            '\\' => self.input_focus = InputFocus::Agent(AgentInputPrefix::TerminalEscape),
-            'w' => {
-                self.input_focus = InputFocus::Agent(AgentInputPrefix::Window);
-                self.message = "window: h editor · q hide · n/p agent · t OMP terminal".to_owned();
-            }
-            'n' => self.new_agent_session()?,
-            'p' => self.switch_agent(-1),
-            'r' => self.resume_recent_agent()?,
-            'f' => {
-                self.agent_hub.follow = !self.agent_hub.follow;
-                self.message = format!("agent following {}", if self.agent_hub.follow { "enabled" } else { "paused" });
-            }
-            'a' => self.acknowledge_agent(),
-            'b' => self.move_agent_replay(true)?,
-            'e' => self.move_agent_replay(false)?,
-            'o' => self.jump_to_agent_location()?,
-            't' => self.open_agent_terminal()?,
-            'c' => self.cancel_active_agent()?,
-            _ => return Ok(false),
-        }
-        Ok(true)
+        self.handle_agent_terminal_input(input)
     }
 
     fn handle_agent_terminal_input(&mut self, input: TerminalInput) -> Result<()> {
         match input {
             TerminalInput::Resized(dimensions) => self.resize_terminal_to(dimensions),
-            TerminalInput::Paste(text) => crate::app_terminal::send_pty(&mut self.agent_terminal, text.as_bytes())?,
+            TerminalInput::Paste(text) => {
+                self.return_active_agent_to_live();
+                self.send_active_agent_input(text.as_bytes())?;
+            }
             TerminalInput::Key(key) => self.handle_agent_terminal_key(key)?,
             event @ TerminalInput::Mouse { .. } => self.send_agent_mouse_input(&event)?,
             TerminalInput::Ignored => {}
@@ -811,7 +709,7 @@ impl App {
                 self.message = "OMP terminal remains open; ACP agents remain attached".to_owned();
                 return Ok(());
             }
-            AgentInputPrefix::TerminalEscape => crate::app_terminal::send_pty(&mut self.agent_terminal, &[0x1c])?,
+            AgentInputPrefix::TerminalEscape => self.send_active_agent_input(&[0x1c])?,
             AgentInputPrefix::None => {}
         }
         if key.control() && key.code == TerminalKeyCode::Char('\\') {
@@ -820,127 +718,151 @@ impl App {
         }
         if key.control() && matches!(key.code, TerminalKeyCode::Char('w' | 'W')) {
             self.input_focus = InputFocus::Agent(AgentInputPrefix::Window);
-            return self.set_message("window: a native agents · h editor · q hide".to_owned());
+            return self.set_message("window: h/l editor · q hide · n/p switch · c new · r resume · a acknowledge · b/e replay".to_owned());
+        }
+        if let Some(index) = self.agent_hub.active
+            && self.agent_hub.sessions[index].state == AgentRunState::Exited
+        {
+            self.message = format!("{} has exited; Ctrl-W c starts a new agent", self.agent_hub.sessions[index].name);
+            return Ok(());
+        }
+        self.return_active_agent_to_live();
+        if matches!(key.code, TerminalKeyCode::Enter)
+            && !key.shift()
+            && let Some(index) = self.agent_hub.active
+        {
+            self.begin_agent_rendered_replay(index);
+            self.agent_hub.sessions[index].state = AgentRunState::Working;
         }
         if let Some(bytes) = terminal_key_bytes(key) {
-            crate::app_terminal::send_pty(&mut self.agent_terminal, &bytes)?;
+            self.send_active_agent_input(&bytes)?;
         }
         Ok(())
     }
 
     fn handle_agent_window_key(&mut self, key: TerminalKey) -> Result<()> {
         match key.code {
-            TerminalKeyCode::Char('h' | 'H' | 'w' | 'W') | TerminalKeyCode::Left => {
+            TerminalKeyCode::Char('h' | 'H' | 'l' | 'L' | 'w' | 'W') | TerminalKeyCode::Left | TerminalKeyCode::Right => {
                 self.input_focus = InputFocus::Editor;
                 self.message = "editor window focused".to_owned();
             }
-            TerminalKeyCode::Char('q' | 'Q' | 'c' | 'C') => {
+            TerminalKeyCode::Char('q' | 'Q') => {
                 self.agent_sidebar_visible = false;
                 self.input_focus = InputFocus::Editor;
                 self.message = "agent hub hidden; sessions remain alive".to_owned();
             }
-            TerminalKeyCode::Char('a' | 'A') => {
-                self.agent_terminal_mode = false;
-                self.message = "native agent hub".to_owned();
-            }
+            TerminalKeyCode::Char('c' | 'C') => self.new_agent_session()?,
+            TerminalKeyCode::Char('r' | 'R') => self.resume_recent_agent()?,
+            TerminalKeyCode::Char('a' | 'A') => self.acknowledge_agent(),
+            TerminalKeyCode::Char('b' | 'B') => self.move_agent_replay(true)?,
+            TerminalKeyCode::Char('e' | 'E') => self.move_agent_replay(false)?,
             TerminalKeyCode::Char('t' | 'T') => self.open_agent_terminal()?,
-            TerminalKeyCode::Char('n' | 'N' | 'l' | 'L') | TerminalKeyCode::Right => self.switch_agent(1),
+            TerminalKeyCode::Char('n' | 'N') => self.switch_agent(1),
             TerminalKeyCode::Char('p' | 'P') => self.switch_agent(-1),
             TerminalKeyCode::Escape => self.message.clear(),
-            _ => self.message = "window: h editor · q hide · a agents · t terminal · n/p switch".to_owned(),
+            _ => self.message = "window: h/l editor · q hide · n/p switch · c new · r resume · a acknowledge · b/e replay".to_owned(),
         }
         Ok(())
     }
 
     pub(super) fn send_agent_mouse_input(&mut self, event: &TerminalInput) -> Result<()> {
-        if !self.agent_terminal_mode {
-            return match event {
-                TerminalInput::Mouse { action: MouseAction::Scroll(lines), .. } => {
-                    self.scroll_agent_output(*lines);
-                    Ok(())
-                }
-                TerminalInput::Mouse { action: MouseAction::Click, column, row } => {
-                    self.select_agent_tab_at(*column, *row);
-                    Ok(())
-                }
-                _ => Ok(()),
+        if let TerminalInput::Mouse { action: MouseAction::Click, column, row: 0 } = event
+            && let Some(start) = ViewportLayout::terminal_sidebar_column_for_size(self.viewport_columns, self.viewport_rows)
+            && *column > start
+        {
+            let inner_width = self.viewport_columns.saturating_sub(start.saturating_add(1));
+            let selected = {
+                let tabs = self.agent_session_tabs();
+                terminal_session_tab_at(&tabs, inner_width, column.saturating_sub(start.saturating_add(1)))
             };
+            if let Some(index) = selected {
+                self.activate_agent(index);
+            }
+            self.foreground_frame_pending = false;
+            return Ok(());
         }
         let Some(local_event) = self.agent_local_mouse_event(event) else {
             return Ok(());
         };
-        crate::app_terminal::send_pty_mouse(&mut self.agent_terminal, &local_event)
-    }
-
-    fn select_agent_tab_at(&mut self, column: usize, row: usize) {
-        if row != 0 {
-            return;
-        }
-        let Some(start) = ViewportLayout::terminal_sidebar_column_for_size(self.viewport_columns, self.viewport_rows) else {
-            return;
+        let Some(index) = self.agent_hub.active else {
+            return Ok(());
         };
-        let local = column.saturating_sub(start.saturating_add(1));
-        let mut offset = 0_usize;
-        for (index, session) in self.agent_hub.sessions.iter().enumerate() {
-            if index != 0 {
-                offset = offset.saturating_add(1);
-            }
-            let width = session
-                .name
-                .chars()
-                .count()
-                .saturating_add(2)
-                .saturating_add(usize::from(session.unread))
-                .saturating_add(if self.agent_hub.active == Some(index) { 2 } else { 0 });
-            if local >= offset && local < offset.saturating_add(width) {
-                self.agent_hub.active = Some(index);
-                self.agent_hub.scroll_rows = 0;
-                self.message = format!("{} · {}", session.name, agent_state_label(session.state));
-                break;
-            }
-            offset = offset.saturating_add(width);
+        if self.agent_hub.sessions[index].state == AgentRunState::Exited && !matches!(&local_event, TerminalInput::Mouse { action: MouseAction::Scroll(_), .. })
+        {
+            self.message = format!("{} has exited; Ctrl-W c starts a new agent", self.agent_hub.sessions[index].name);
+            return Ok(());
         }
+        let session = &mut self.agent_hub.sessions[index];
+        session.rendered_replay.cursor = None;
+        if let TerminalInput::Mouse { action: MouseAction::Scroll(lines), .. } = &local_event
+            && let Some(terminal) = &mut session.terminal
+            && terminal.surface().mouse_protocol_mode() == vt100::MouseProtocolMode::None
+        {
+            terminal.scroll_viewport(*lines);
+            self.foreground_frame_pending = false;
+            return Ok(());
+        }
+        if !matches!(&local_event, TerminalInput::Mouse { action: MouseAction::Scroll(_), .. })
+            && let Some(terminal) = &mut session.terminal
+        {
+            terminal.return_viewport_to_live();
+        }
+        crate::app_terminal::send_pty_mouse(&mut session.terminal, &local_event)?;
+        self.foreground_frame_pending = false;
+        Ok(())
     }
 
-    fn active_agent_replay_selected(&self) -> bool {
-        self.agent_hub.active.and_then(|index| self.agent_hub.sessions.get(index)).is_some_and(|session| session.replay.current().is_some())
-    }
-
-    fn scroll_agent_output(&mut self, lines: isize) {
-        self.agent_hub.follow = false;
-        self.agent_hub.scroll_rows = if self.active_agent_replay_selected() {
-            if lines.is_negative() {
-                self.agent_hub.scroll_rows.saturating_sub(lines.unsigned_abs())
-            } else {
-                self.agent_hub.scroll_rows.saturating_add(lines.unsigned_abs())
-            }
-        } else if lines.is_negative() {
-            self.agent_hub.scroll_rows.saturating_add(lines.unsigned_abs())
-        } else {
-            self.agent_hub.scroll_rows.saturating_sub(lines.unsigned_abs())
+    pub(super) fn send_active_agent_input(&mut self, bytes: &[u8]) -> Result<()> {
+        let Some(index) = self.agent_hub.active else {
+            return Ok(());
         };
+        if self.agent_hub.sessions[index].state == AgentRunState::Exited {
+            self.message = format!("{} has exited; Ctrl-W c starts a new agent", self.agent_hub.sessions[index].name);
+            return Ok(());
+        }
+        crate::app_terminal::send_pty(&mut self.agent_hub.sessions[index].terminal, bytes)?;
+        self.foreground_frame_pending = false;
+        Ok(())
+    }
+
+    fn return_active_agent_to_live(&mut self) {
+        if let Some(index) = self.agent_hub.active {
+            let session = &mut self.agent_hub.sessions[index];
+            session.rendered_replay.cursor = None;
+            if let Some(terminal) = &mut session.terminal {
+                terminal.return_viewport_to_live();
+            }
+        }
     }
 
     pub(super) fn agent_local_mouse_event(&self, event: &TerminalInput) -> Option<TerminalInput> {
         let start = ViewportLayout::terminal_sidebar_column_for_size(self.viewport_columns, self.viewport_rows)?.saturating_add(1);
         match event {
-            TerminalInput::Mouse { action, column, row } => Some(TerminalInput::Mouse { action: *action, column: column.saturating_sub(start), row: *row }),
-            TerminalInput::Key(_) | TerminalInput::Paste(_) | TerminalInput::Resized(_) | TerminalInput::Ignored => None,
+            TerminalInput::Mouse { action, column, row } if *row >= AGENT_SESSION_HEADER_ROWS => {
+                Some(TerminalInput::Mouse { action: *action, column: column.saturating_sub(start), row: row.saturating_sub(AGENT_SESSION_HEADER_ROWS) })
+            }
+            TerminalInput::Mouse { .. } | TerminalInput::Key(_) | TerminalInput::Paste(_) | TerminalInput::Resized(_) | TerminalInput::Ignored => None,
         }
     }
 
     pub(super) fn resize_agent_terminal(&mut self) {
         let (rows, columns) = self.agent_terminal_dimensions();
-        let error = self.agent_terminal.as_mut().and_then(|terminal| terminal.resize(rows, columns).err());
-        if let Some(error) = error {
-            self.show_error(format!("OMP terminal resize: {error}"));
+        let mut errors = Vec::new();
+        for session in &mut self.agent_hub.sessions {
+            if let Some(error) = session.terminal.as_mut().and_then(|terminal| terminal.resize(rows, columns).err()) {
+                errors.push(format!("{}: {error}", session.name));
+            }
+        }
+        if !errors.is_empty() {
+            self.show_error(format!("OMP terminal resize: {}", errors.join("; ")));
         }
     }
 
-    fn agent_terminal_dimensions(&self) -> (u16, u16) {
+    pub(super) fn agent_terminal_dimensions(&self) -> (u16, u16) {
         let inner_columns = ViewportLayout::terminal_sidebar_column_for_size(self.viewport_columns, self.viewport_rows)
             .map_or(1, |column| self.viewport_columns.saturating_sub(column.saturating_add(1)));
-        (u16::try_from(self.viewport_rows).unwrap_or(u16::MAX).max(1), u16::try_from(inner_columns).unwrap_or(u16::MAX).max(1))
+        let terminal_rows = self.viewport_rows.saturating_sub(AGENT_SESSION_HEADER_ROWS).max(1);
+        (u16::try_from(terminal_rows).unwrap_or(u16::MAX), u16::try_from(inner_columns).unwrap_or(u16::MAX).max(1))
     }
 }
 
@@ -948,30 +870,96 @@ fn tool_state(_status: Option<&str>) -> AgentRunState {
     AgentRunState::Working
 }
 
+fn omp_acp_activity(event: &OmpAcpBridgeEvent, location: Option<&AcpLocation>) -> String {
+    match event.kind.as_ref() {
+        "session_start" => "session attached".to_owned(),
+        "prompt" => "prompt submitted".to_owned(),
+        "agent_start" | "turn_start" => "working".to_owned(),
+        "message_update" => "responding".to_owned(),
+        "agent_end" | "turn_end" => "turn complete".to_owned(),
+        "tool_start" => bridge_tool_activity(event.tool_name.as_deref(), event.intent.as_deref().or(event.summary.as_deref()), location),
+        "tool_update" => bridge_tool_activity(event.tool_name.as_deref(), None, location),
+        "tool_end" => format!("{} {}", event.tool_name.as_deref().unwrap_or("tool"), if event.is_error { "failed" } else { "complete" }),
+        "session_shutdown" => "session stopped".to_owned(),
+        other => compact(other, 80),
+    }
+}
+
+fn update_omp_acp_session(
+    session: &mut AgentSessionState,
+    event: &OmpAcpBridgeEvent,
+    is_main: bool,
+    active: bool,
+    actor: &str,
+    activity: &str,
+    location: Option<&AcpLocation>,
+) {
+    apply_omp_acp_run_state(session, event, is_main, active);
+    if let Some(location) = location {
+        session.pending_location = Some(location.clone());
+    }
+    if !active && matches!(event.kind.as_ref(), "message_update" | "tool_start" | "tool_update" | "tool_end") {
+        session.unread = true;
+    }
+    if session.rendered_replay.recording && omp_acp_event_anchors_replay(event.kind.as_ref(), location.is_some()) {
+        if session.pending_replay_metadata.len() >= AgentRenderedReplay::MAX_FRAMES {
+            session.pending_replay_metadata.pop_front();
+        }
+        session.pending_replay_metadata.push_back(PendingAgentReplayMetadata {
+            metadata: AgentReplayMetadata { actor: actor.into(), activity: activity.into(), location: location.cloned() },
+            polls_without_terminal_change: 0,
+        });
+    }
+}
+
+fn apply_omp_acp_run_state(session: &mut AgentSessionState, event: &OmpAcpBridgeEvent, is_main: bool, active: bool) {
+    match event.kind.as_ref() {
+        "session_start" if is_main => {
+            if let Some(session_id) = &event.session_id {
+                session.id = session_id.clone();
+            } else if let Some(file_name) = event.session_file.as_deref().and_then(Path::file_stem).and_then(std::ffi::OsStr::to_str) {
+                session.id = file_name.into();
+            }
+            session.state = AgentRunState::Idle;
+        }
+        "agent_end" | "turn_end" if is_main => {
+            session.state = AgentRunState::Done;
+            session.unread = !active;
+            session.rendered_replay.finish_after_poll();
+        }
+        "prompt" | "agent_start" | "turn_start" | "message_update" | "tool_start" | "tool_update" | "agent_end" | "turn_end" | "session_start" => {
+            session.state = AgentRunState::Working;
+        }
+        "session_shutdown" if is_main => session.state = AgentRunState::Exited,
+        _ => {}
+    }
+}
+
+fn omp_acp_event_anchors_replay(kind: &str, has_location: bool) -> bool {
+    matches!(kind, "prompt" | "tool_start" | "tool_end" | "agent_end" | "turn_end" | "session_shutdown") || kind == "tool_update" && has_location
+}
+
+fn bridge_tool_activity(tool: Option<&str>, reason: Option<&str>, _location: Option<&AcpLocation>) -> String {
+    let tool = compact(tool.unwrap_or("tool"), 40);
+    reason.map_or(tool.clone(), |reason| format!("{tool} · {}", compact(reason, 100)))
+}
+
 fn agent_state_label(state: AgentRunState) -> &'static str {
     match state {
         AgentRunState::Starting => "starting",
         AgentRunState::Idle => "idle",
         AgentRunState::Working => "working",
-        AgentRunState::Blocked => "needs attention",
         AgentRunState::Done => "done (unread)",
         AgentRunState::Exited => "exited",
     }
 }
 
-fn agent_tool_evidence_text(root_workspace: &Path, evidence: &AcpToolEvidence) -> String {
-    let mut detail = evidence.summary.to_string();
-    for diff in &evidence.diffs {
-        if !detail.is_empty() && !detail.ends_with('\n') {
-            detail.push('\n');
-        }
-        let path = diff.path.strip_prefix(root_workspace).unwrap_or(&diff.path);
-        detail.push_str("changed ");
-        detail.push_str(&path.to_string_lossy());
-        if !diff.patch.is_empty() {
-            detail.push('\n');
-            detail.push_str(&diff.patch);
-        }
+const fn agent_terminal_session_status(state: AgentRunState) -> TerminalSessionStatus {
+    match state {
+        AgentRunState::Starting => TerminalSessionStatus::Starting,
+        AgentRunState::Idle => TerminalSessionStatus::Idle,
+        AgentRunState::Working => TerminalSessionStatus::Working,
+        AgentRunState::Done => TerminalSessionStatus::Done,
+        AgentRunState::Exited => TerminalSessionStatus::Exited,
     }
-    detail
 }

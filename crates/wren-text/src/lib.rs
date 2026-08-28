@@ -178,7 +178,6 @@ impl TextStore for CropText {
 /// replacement pieces, so a localized change does not duplicate the original
 /// file. Callers must keep the normal external-change identity checks in
 /// place; a mapping represents the file generation that was opened.
-#[derive(Clone)]
 pub struct MmapPieceText {
     base: PieceBase,
     /// Newline byte offsets in the immutable base generation. Every snapshot
@@ -188,6 +187,17 @@ pub struct MmapPieceText {
     base_newlines: Arc<[usize]>,
     pieces: Vec<TextPiece>,
     len: usize,
+}
+
+impl Clone for MmapPieceText {
+    fn clone(&self) -> Self {
+        // A following snapshot can introduce an added piece and split the
+        // base piece at both edit boundaries. Preserve bounded headroom so a
+        // local edit does not immediately reallocate the cloned piece table.
+        let mut pieces = Vec::with_capacity(self.pieces.len().saturating_add(3));
+        pieces.extend(self.pieces.iter().cloned());
+        Self { base: self.base.clone(), base_newlines: Arc::clone(&self.base_newlines), pieces, len: self.len }
+    }
 }
 
 #[derive(Clone)]
@@ -360,14 +370,15 @@ impl MmapPieceText {
     }
 
     fn coalesce_adjacent_pieces(&mut self) {
-        let mut coalesced = Vec::with_capacity(self.pieces.len());
-        for piece in self.pieces.drain(..) {
-            let merged = match (coalesced.last_mut(), &piece) {
-                (Some(TextPiece::Base(left)), TextPiece::Base(right)) if left.end == right.start => {
+        let mut index = 1;
+        while index < self.pieces.len() {
+            let (left, right) = self.pieces.split_at_mut(index);
+            let merged = match (left.last_mut(), right.first()) {
+                (Some(TextPiece::Base(left)), Some(TextPiece::Base(right))) if left.end == right.start => {
                     left.end = right.end;
                     true
                 }
-                (Some(TextPiece::Added { text: left_text, range: left }), TextPiece::Added { text: right_text, range: right })
+                (Some(TextPiece::Added { text: left_text, range: left }), Some(TextPiece::Added { text: right_text, range: right }))
                     if Arc::ptr_eq(left_text, right_text) && left.end == right.start =>
                 {
                     left.end = right.end;
@@ -375,11 +386,12 @@ impl MmapPieceText {
                 }
                 _ => false,
             };
-            if !merged {
-                coalesced.push(piece);
+            if merged {
+                self.pieces.remove(index);
+            } else {
+                index += 1;
             }
         }
-        self.pieces = coalesced;
     }
 
     fn replace(&mut self, range: Range<usize>, insert: &str) {

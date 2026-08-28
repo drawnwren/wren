@@ -42,6 +42,7 @@
                 checkAsset = pkgs.lib.any (suffix: pkgs.lib.hasSuffix suffix sourcePath) [
                   "/crates/wren-extension/src/spike.wat"
                   "/crates/wren-tui/src/help.txt"
+                  "/crates/wren-tui/src/omp_acp_bridge.ts"
                   "/crates/wren-types/proptest-regressions/lib.txt"
                   "/harness/corpus/documents/unicode.txt"
                   "/scripts/layer-check.py"

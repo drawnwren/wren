@@ -180,6 +180,7 @@ impl App {
 
     pub(super) fn set_message(&mut self, message: impl Into<String>) -> Result<()> {
         self.message = message.into();
+        self.sync_message_deadline();
         Ok(())
     }
 
@@ -187,6 +188,7 @@ impl App {
         let message = message.to_string();
         self.record_debug_output(severity, &message);
         self.message = message.clone();
+        self.sync_message_deadline();
         if severity == Severity::Error {
             self.popup = Some(TextPopup::new("Error", message));
             self.popup_deadline = Some(Instant::now() + Duration::from_secs(8));
@@ -194,11 +196,33 @@ impl App {
     }
 
     pub(super) fn capture_debug_output(&mut self) {
+        self.sync_message_deadline();
         if self.message.is_empty() {
             return;
         }
         let message = self.message.clone();
         self.record_debug_output(Severity::Info, &message);
+    }
+
+    fn sync_message_deadline(&mut self) {
+        if self.message.is_empty() {
+            self.message_deadline = None;
+            return;
+        }
+        if self.message_deadline.as_ref().is_some_and(|(_, message)| message.as_ref() == self.message) {
+            return;
+        }
+        self.message_deadline = Some((Instant::now() + STATUS_MESSAGE_PERIOD, self.message.clone().into_boxed_str()));
+    }
+
+    pub(super) fn poll_message_timeout(&mut self) -> bool {
+        self.sync_message_deadline();
+        if self.message_deadline.as_ref().is_none_or(|(deadline, _)| Instant::now() < *deadline) {
+            return false;
+        }
+        self.message_deadline = None;
+        self.message.clear();
+        true
     }
 
     pub(super) fn record_debug_output(&mut self, severity: Severity, text: &str) {
@@ -285,18 +309,7 @@ impl App {
     }
 
     pub(super) fn dispatch_key(&mut self, key: KeyEvent) {
-        if matches!(self.active.editor.mode(), Mode::Insert | Mode::Replace)
-            && (matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete)
-                || matches!(key.code, KeyCode::Char(_) if key.modifiers.is_empty())
-                || matches!(key.code, KeyCode::Char('w' | 'u') if key.modifiers == Modifiers::CONTROL))
-        {
-            match self.active.editor.handle_key(key) {
-                Ok(transaction) => {
-                    self.message.clear();
-                    self.after_effect(transaction, Vec::new());
-                }
-                Err(error) => self.engine_error(error),
-            }
+        if self.dispatch_realtime_key(key) {
             return;
         }
         let registers_before = self.active.editor.registers().map(|(name, value)| (name, (value.text.clone(), value.linewise))).collect();
@@ -317,6 +330,33 @@ impl App {
             }
             Err(error) => self.engine_error(error),
         }
+    }
+
+    fn dispatch_realtime_key(&mut self, key: KeyEvent) -> bool {
+        let mode = self.active.editor.mode();
+        let insert_key = matches!(mode, Mode::Insert | Mode::Replace)
+            && (matches!(key.code, KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete)
+                || matches!(key.code, KeyCode::Char(_) if key.modifiers.is_empty())
+                || matches!(key.code, KeyCode::Char('w' | 'u') if key.modifiers == Modifiers::CONTROL));
+        // Motions cannot change registers, marks, macros, or repeat data. Keep
+        // their physical-input path free of the durable-state snapshots that
+        // are required for operators and commands which can change them.
+        let cursor_only = match (mode, key.modifiers, key.code) {
+            (Mode::Normal, modifiers, KeyCode::Char('h' | 'j' | 'k' | 'l' | 'G')) if modifiers.is_empty() => true,
+            (Mode::Visual | Mode::VisualLine, modifiers, KeyCode::Char('h' | 'j' | 'k' | 'l')) if modifiers.is_empty() => true,
+            _ => false,
+        };
+        if !insert_key && !cursor_only {
+            return false;
+        }
+        match self.active.editor.handle_key(key) {
+            Ok(transaction) => {
+                self.message.clear();
+                self.after_effect(transaction, Vec::new());
+            }
+            Err(error) => self.engine_error(error),
+        }
+        true
     }
 
     pub(super) fn engine_error(&mut self, error: EngineError) {

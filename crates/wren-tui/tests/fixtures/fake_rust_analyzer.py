@@ -3,7 +3,7 @@ import json
 import os
 import sys
 
-log_path = os.environ["WREN_TEST_LSP_LOG"]
+log_path = os.environ.get("WREN_TEST_LSP_LOG", os.path.join(os.environ["HOME"], "lsp.log"))
 while True:
     headers = {}
     while True:
