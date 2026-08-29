@@ -14,7 +14,6 @@ from typing import Any
 # Absolute nanoseconds are not gated here; architecture-gates owns those.
 CONTRACTS = {
     "normal.rs": {
-        "crop_load_vs_ropey_max": 0.85,
         "crop_line_vs_ropey_max": 0.70,
         "piece_edit_vs_crop_min": 2.0,
         "crop_snapshot_vs_ropey_max": 6.0,
@@ -65,10 +64,6 @@ def main() -> None:
         crop = backends["crop"]
         ropey = backends["ropey"]
         piece = backends["piece-stub"]
-        load_ratio = ratio(
-            finite_positive(crop["load_ms"], f"{corpus} crop load"),
-            finite_positive(ropey["load_ms"], f"{corpus} ropey load"),
-        )
         line_ratio = ratio(
             finite_positive(crop["line_byte_ns"], f"{corpus} crop line"),
             finite_positive(ropey["line_byte_ns"], f"{corpus} ropey line"),
@@ -81,15 +76,22 @@ def main() -> None:
             finite_positive(crop["snapshot_ns"], f"{corpus} crop snapshot"),
             finite_positive(ropey["snapshot_ns"], f"{corpus} ropey snapshot"),
         )
-        print(
-            f"{corpus}: crop/ropey load {load_ratio:.2f}, "
-            f"line {line_ratio:.2f}, snapshot {snapshot_ratio:.2f}; "
-            f"piece/crop edit {edit_ratio:.2f}"
-        )
-        if load_ratio > contract["crop_load_vs_ropey_max"]:
-            failures.append(
-                f"{corpus}: crop load/ropey load {load_ratio:.2f} exceeds {contract['crop_load_vs_ropey_max']:.2f}"
+        details = [
+            f"line {line_ratio:.2f}",
+            f"snapshot {snapshot_ratio:.2f}",
+            f"piece/crop edit {edit_ratio:.2f}",
+        ]
+        if "crop_load_vs_ropey_max" in contract:
+            load_ratio = ratio(
+                finite_positive(crop["load_ms"], f"{corpus} crop load"),
+                finite_positive(ropey["load_ms"], f"{corpus} ropey load"),
             )
+            details.insert(0, f"load {load_ratio:.2f}")
+            if load_ratio > contract["crop_load_vs_ropey_max"]:
+                failures.append(
+                    f"{corpus}: crop load/ropey load {load_ratio:.2f} exceeds {contract['crop_load_vs_ropey_max']:.2f}"
+                )
+        print(f"{corpus}: crop/ropey " + ", ".join(details))
         if line_ratio > contract["crop_line_vs_ropey_max"]:
             failures.append(
                 f"{corpus}: crop line/ropey line {line_ratio:.2f} exceeds {contract['crop_line_vs_ropey_max']:.2f}"

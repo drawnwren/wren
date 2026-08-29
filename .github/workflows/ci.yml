@@ -66,7 +66,7 @@ jobs:
       - name: TextStore heap budget
         run: |
           nix develop --command bash -lc 'cargo run -p wren-text --locked --release --example textstore_memory --features memory-profiling -- crop harness/corpus/documents/unicode.txt > textstore-memory.txt'
-          nix develop --command python3 scripts/check-textstore-memory.py textstore-memory.txt --max-steady-bytes 4000000 --max-peak-bytes 8000000 --max-total-bytes 8000000
+          nix develop --command python3 scripts/check-textstore-memory.py textstore-memory.txt --max-steady-bytes 1000000 --max-peak-bytes 2000000 --max-total-bytes 2000000
       - uses: actions/upload-artifact@v4
         with:
           name: textstore-performance-ubuntu-24.04

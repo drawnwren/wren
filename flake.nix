@@ -334,7 +334,7 @@
             cargo run -p wren-corpus --locked --release --bin measure -- --json --skip-generated > "$TMPDIR/textstore.json"
             python3 scripts/check-textstore-performance.py "$TMPDIR/textstore.json"
             cargo run -p wren-text --locked --release --example textstore_memory --features memory-profiling -- crop harness/corpus/documents/unicode.txt > "$TMPDIR/textstore-memory.txt"
-            python3 scripts/check-textstore-memory.py "$TMPDIR/textstore-memory.txt" --max-steady-bytes 4000000 --max-peak-bytes 8000000 --max-total-bytes 8000000
+            python3 scripts/check-textstore-memory.py "$TMPDIR/textstore-memory.txt" --max-steady-bytes 1000000 --max-peak-bytes 2000000 --max-total-bytes 2000000
           '';
           latency = scope.mkCargoCheck "latency" ''
             cargo run -p wren-latency --locked --release -- --iterations 10000 --output "$TMPDIR/latency.json"
