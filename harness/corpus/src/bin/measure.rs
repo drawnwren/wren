@@ -76,6 +76,7 @@ fn measure<T: TextStore>(backend: &'static str, path: &Path) -> Result<Measureme
 }
 
 fn paths() -> Result<Vec<PathBuf>> {
+    let skip_generated = env::args().any(|argument| argument == "--skip-generated");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     Ok([
         wren_benchmark_support::normal_rust_corpus()?,
@@ -85,6 +86,7 @@ fn paths() -> Result<Vec<PathBuf>> {
     ]
     .into_iter()
     .filter(|path| path.exists())
+    .filter(|path| !(skip_generated && path.components().any(|component| component.as_os_str() == "generated")))
     .collect())
 }
 

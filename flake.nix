@@ -46,6 +46,10 @@
                   "/crates/wren-types/proptest-regressions/lib.txt"
                   "/harness/corpus/documents/unicode.txt"
                   "/scripts/layer-check.py"
+                  "/scripts/lizard.sh"
+                  "/scripts/check-textstore-performance.py"
+                  "/scripts/check-textstore-memory.py"
+                  "/whitelizard.txt"
                 ] || pkgs.lib.hasInfix "/crates/wren-tui/tests/fixtures/" sourcePath
                   || pkgs.lib.hasInfix "/harness/conformance/goldens/" sourcePath;
               in
@@ -96,6 +100,7 @@
             pkgs.cargo-deny
             pkgs.cargo-fuzz
             pkgs.cargo-nextest
+            pkgs.python3Packages.lizard
             pkgs.tree-sitter
             oracle
           ];
@@ -291,6 +296,20 @@
           # `cargo deny check`; the sandboxed flake check covers local policy.
           deny = scope.mkCargoCheck "deny" "cargo deny check bans licenses sources";
           layer = scope.mkCargoCheck "layer" "python3 scripts/layer-check.py";
+          complexity = scope.pkgs.runCommand "wren-complexity-check" {
+            nativeBuildInputs = [ scope.pkgs.python3Packages.lizard ];
+          } ''
+            mkdir -p work/scripts
+            cp -r ${./crates} work/crates
+            cp -r ${./harness} work/harness
+            cp -r ${./fuzz} work/fuzz
+            cp ${./whitelizard.txt} work/whitelizard.txt
+            cp ${./scripts/lizard.sh} work/scripts/lizard.sh
+            cd work
+            bash scripts/lizard.sh
+            mkdir -p "$out"
+            touch "$out/passed"
+          '';
           nextest = scope.craneLib.cargoNextest (scope.commonArgs // {
             cargoArtifacts = scope.cargoArtifacts;
             cargoNextestExtraArgs = "--test-threads=1";
@@ -309,6 +328,13 @@
             cargo run -p wren-corpus --locked --bin wren-corpus -- generate
             cargo bench -p wren-text --locked --bench textstore -- --test
             cargo bench -p wren-provider --locked --bench provider_acceleration -- --test
+          '';
+          textstore-performance = scope.mkCargoCheck "textstore-performance" ''
+            cargo run -p wren-corpus --locked --bin wren-corpus -- generate
+            cargo run -p wren-corpus --locked --release --bin measure -- --json --skip-generated > "$TMPDIR/textstore.json"
+            python3 scripts/check-textstore-performance.py "$TMPDIR/textstore.json"
+            cargo run -p wren-text --locked --release --example textstore_memory --features memory-profiling -- crop harness/corpus/documents/unicode.txt > "$TMPDIR/textstore-memory.txt"
+            python3 scripts/check-textstore-memory.py "$TMPDIR/textstore-memory.txt" --max-steady-bytes 4000000 --max-peak-bytes 8000000 --max-total-bytes 8000000
           '';
           latency = scope.mkCargoCheck "latency" ''
             cargo run -p wren-latency --locked --release -- --iterations 10000 --output "$TMPDIR/latency.json"
