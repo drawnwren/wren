@@ -10,8 +10,8 @@ use wren_view::CatppuccinFlavor;
 use wren_view::CatppuccinPalette;
 use wren_view::{CatppuccinColor, DesiredGrid, EditorTheme, RasterBorder, RasterLayer, RasterQuad};
 
-pub(super) const ANIMATION_FRAME_MILLIS: u64 = 83;
-pub(super) const ANIMATION_FRAME_PERIOD: Duration = Duration::from_millis(ANIMATION_FRAME_MILLIS);
+pub(crate) const ANIMATION_FRAME_MILLIS: u64 = 83;
+pub(crate) const ANIMATION_FRAME_PERIOD: Duration = Duration::from_millis(ANIMATION_FRAME_MILLIS);
 const FULL_DENSITY_SHORT_SIDE: f64 = 80.0;
 const NARROW_WINDOW_TRANSITION: f64 = 28.0;
 const FULL_DENSITY_TILE_EDGE: f64 = 5.0;
@@ -32,7 +32,7 @@ struct CachedCanvas {
 }
 
 #[derive(Debug)]
-pub(super) struct StartupScreen {
+pub(crate) struct StartupScreen {
     canvas: Option<CachedCanvas>,
     alternate_canvas: Option<CachedCanvas>,
     reveal_origin: Option<Duration>,
@@ -48,7 +48,7 @@ impl Default for StartupScreen {
 }
 
 impl StartupScreen {
-    pub(super) fn from_seed(seed: u64) -> Self {
+    pub(crate) fn from_seed(seed: u64) -> Self {
         let x_seed = mix_seed(seed);
         let y_seed = mix_seed(x_seed);
         let phase_seed = mix_seed(y_seed);
@@ -63,13 +63,13 @@ impl StartupScreen {
         }
     }
 
-    pub(super) fn set_cell_height_to_width(&mut self, ratio: f64) {
+    pub(crate) fn set_cell_height_to_width(&mut self, ratio: f64) {
         if ratio.is_finite() && ratio > 0.0 {
             self.cell_height_to_width = ratio;
         }
     }
 
-    pub(super) fn paint(&mut self, mut grid: DesiredGrid, elapsed: Duration, theme: EditorTheme) -> DesiredGrid {
+    pub(crate) fn paint(&mut self, mut grid: DesiredGrid, elapsed: Duration, theme: EditorTheme) -> DesiredGrid {
         let content_rows = grid.height.saturating_sub(1);
         if grid.width == 0 || content_rows == 0 {
             return grid;

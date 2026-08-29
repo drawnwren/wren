@@ -1,10 +1,10 @@
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ProviderDemandKey {
-    pub(super) revision: DocumentRevision,
-    pub(super) visible: Range<usize>,
-    pub(super) near_viewport: Range<usize>,
+pub(crate) struct ProviderDemandKey {
+    pub(crate) revision: DocumentRevision,
+    pub(crate) visible: Range<usize>,
+    pub(crate) near_viewport: Range<usize>,
 }
 
 impl From<&ProviderRefresh> for ProviderDemandKey {
@@ -14,48 +14,48 @@ impl From<&ProviderRefresh> for ProviderDemandKey {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ProviderRefresh {
-    pub(super) buffer_id: BufferId,
-    pub(super) document_id: DocumentId,
-    pub(super) revision: DocumentRevision,
-    pub(super) text: FrameText,
+pub(crate) struct ProviderRefresh {
+    pub(crate) buffer_id: BufferId,
+    pub(crate) document_id: DocumentId,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) text: FrameText,
     /// A contiguous editor revision chain. When it cannot be replayed from
     /// the provider's revision, the worker deliberately resynchronizes with
     /// this refresh's snapshot instead of guessing.
-    pub(super) transactions: Vec<Transaction>,
-    pub(super) bundle: LanguageBundle,
-    pub(super) visible: Range<usize>,
-    pub(super) near_viewport: Range<usize>,
+    pub(crate) transactions: Vec<Transaction>,
+    pub(crate) bundle: LanguageBundle,
+    pub(crate) visible: Range<usize>,
+    pub(crate) near_viewport: Range<usize>,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct ProviderCompletion {
-    pub(super) document_id: DocumentId,
-    pub(super) revision: DocumentRevision,
-    pub(super) text: FrameText,
-    pub(super) bundle: LanguageBundle,
-    pub(super) byte: usize,
+pub(crate) struct ProviderCompletion {
+    pub(crate) document_id: DocumentId,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) text: FrameText,
+    pub(crate) bundle: LanguageBundle,
+    pub(crate) byte: usize,
 }
 
-pub(super) struct PersistentLsp {
-    pub(super) document_id: DocumentId,
-    pub(super) revision: DocumentRevision,
-    pub(super) uri: String,
-    pub(super) client: LspClient,
-    pub(super) server: LanguageServerInvocation,
-    pub(super) root: PathBuf,
-    pub(super) open_documents: BTreeMap<DocumentId, LspOpenDocument>,
-    pub(super) capabilities: LspCapabilities,
-    pub(super) semantic_due: Option<Instant>,
+pub(crate) struct PersistentLsp {
+    pub(crate) document_id: DocumentId,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) uri: String,
+    pub(crate) client: LspClient,
+    pub(crate) server: LanguageServerInvocation,
+    pub(crate) root: PathBuf,
+    pub(crate) open_documents: BTreeMap<DocumentId, LspOpenDocument>,
+    pub(crate) capabilities: LspCapabilities,
+    pub(crate) semantic_due: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct LspOpenDocument {
-    pub(super) uri: String,
-    pub(super) revision: DocumentRevision,
+pub(crate) struct LspOpenDocument {
+    pub(crate) uri: String,
+    pub(crate) revision: DocumentRevision,
 }
 
-pub(super) type LspCompletion = Box<dyn FnOnce(&mut App) + Send>;
+pub(crate) type LspCompletion = Box<dyn FnOnce(&mut App) + Send>;
 
 type LspWork = Box<dyn FnOnce() -> LspCompletion + Send>;
 
@@ -64,14 +64,14 @@ struct LspWorkerMessage {
     result: mpsc::SyncSender<LspCompletion>,
 }
 
-pub(super) struct LspWorker {
+pub(crate) struct LspWorker {
     sender: Option<mpsc::SyncSender<LspWorkerMessage>>,
     join: Option<JoinHandle<()>>,
     cancellation: Arc<AtomicBool>,
 }
 
 impl LspWorker {
-    pub(super) fn start() -> Result<Self> {
+    pub(crate) fn start() -> Result<Self> {
         // App owns at most one in-flight LSP operation. Pre-spawning its broker
         // keeps thread and process creation outside the physical-input poll;
         // the due-time transition is only a bounded nonblocking submission.
@@ -91,11 +91,11 @@ impl LspWorker {
         Ok(Self { sender: Some(sender), join: Some(join), cancellation: Arc::new(AtomicBool::new(false)) })
     }
 
-    pub(super) fn cancellation(&self) -> Arc<AtomicBool> {
+    pub(crate) fn cancellation(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancellation)
     }
 
-    pub(super) fn try_submit(&self, work: impl FnOnce() -> LspCompletion + Send + 'static) -> Result<mpsc::Receiver<LspCompletion>> {
+    pub(crate) fn try_submit(&self, work: impl FnOnce() -> LspCompletion + Send + 'static) -> Result<mpsc::Receiver<LspCompletion>> {
         self.cancellation.store(false, Ordering::Release);
         let (result, receiver) = mpsc::sync_channel(1);
         self.sender
@@ -115,7 +115,7 @@ impl Drop for LspWorker {
     }
 }
 
-pub(super) enum ProviderWorkerMessage {
+pub(crate) enum ProviderWorkerMessage {
     Refresh(Box<ProviderRefresh>),
     Complete(Box<ProviderCompletion>),
     HighlightNow(Box<ImmediateHighlight>),
@@ -123,57 +123,57 @@ pub(super) enum ProviderWorkerMessage {
     Stop,
 }
 
-pub(super) struct ImmediateHighlight {
-    pub(super) document_id: DocumentId,
-    pub(super) revision: DocumentRevision,
-    pub(super) text: Arc<str>,
-    pub(super) bundle: LanguageBundle,
-    pub(super) reply: mpsc::SyncSender<Result<Vec<HighlightSpan>, String>>,
+pub(crate) struct ImmediateHighlight {
+    pub(crate) document_id: DocumentId,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) text: Arc<str>,
+    pub(crate) bundle: LanguageBundle,
+    pub(crate) reply: mpsc::SyncSender<Result<Vec<HighlightSpan>, String>>,
 }
 
-pub(super) enum ProviderWorkerResult {
+pub(crate) enum ProviderWorkerResult {
     Decorations { buffer_id: BufferId, document_id: DocumentId, revision: DocumentRevision, update: ProviderDecorationUpdate, ranges: Vec<Range<usize>> },
     Completion { document_id: DocumentId, session: CompletionSession },
     Failed { document_id: DocumentId, message: String },
 }
 
-pub(super) enum ProviderDecorationUpdate {
+pub(crate) enum ProviderDecorationUpdate {
     Baseline(BufferDecorations),
     Partial(Vec<DecorationSpan>),
 }
 
-pub(super) struct ProviderWorker {
+pub(crate) struct ProviderWorker {
     sender: Option<mpsc::SyncSender<ProviderWorkerMessage>>,
     immediate_sender: Option<mpsc::SyncSender<ProviderWorkerMessage>>,
     results: mpsc::Receiver<ProviderWorkerResult>,
     join: Option<JoinHandle<()>>,
 }
 
-pub(super) struct GitHunkRequest {
-    pub(super) buffer_id: BufferId,
-    pub(super) revision: DocumentRevision,
-    pub(super) before: Arc<str>,
-    pub(super) after: FrameText,
+pub(crate) struct GitHunkRequest {
+    pub(crate) buffer_id: BufferId,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) before: Arc<str>,
+    pub(crate) after: FrameText,
 }
 
-pub(super) struct PendingGitHunkRefresh {
-    pub(super) due: Instant,
-    pub(super) request: GitHunkRequest,
+pub(crate) struct PendingGitHunkRefresh {
+    pub(crate) due: Instant,
+    pub(crate) request: GitHunkRequest,
 }
 
-pub(super) struct GitHunkResult {
-    pub(super) buffer_id: BufferId,
-    pub(super) revision: DocumentRevision,
-    pub(super) hunks: Vec<GitHunk>,
+pub(crate) struct GitHunkResult {
+    pub(crate) buffer_id: BufferId,
+    pub(crate) revision: DocumentRevision,
+    pub(crate) hunks: Vec<GitHunk>,
 }
 
-pub(super) struct GitHunkWorker {
+pub(crate) struct GitHunkWorker {
     sender: mpsc::SyncSender<GitHunkRequest>,
     results: mpsc::Receiver<GitHunkResult>,
 }
 
 impl GitHunkWorker {
-    pub(super) fn start() -> Result<Self> {
+    pub(crate) fn start() -> Result<Self> {
         Self::start_with_limits(wren_scheduling::RuntimeLimits::default())
     }
 
@@ -191,11 +191,11 @@ impl GitHunkWorker {
         Ok(Self { sender, results: receiver })
     }
 
-    pub(super) fn refresh(&self, request: GitHunkRequest) {
+    pub(crate) fn refresh(&self, request: GitHunkRequest) {
         let _ = self.sender.try_send(request);
     }
 
-    pub(super) fn try_result(&self) -> Option<GitHunkResult> {
+    pub(crate) fn try_result(&self) -> Option<GitHunkResult> {
         self.results.try_recv().ok()
     }
 }
@@ -213,14 +213,14 @@ fn git_hunk_loop(requests: mpsc::Receiver<GitHunkRequest>, results: mpsc::SyncSe
     }
 }
 
-pub(super) fn join_worker_thread(join: &mut Option<JoinHandle<()>>) {
+pub(crate) fn join_worker_thread(join: &mut Option<JoinHandle<()>>) {
     if let Some(join) = join.take() {
         let _ = join.join();
     }
 }
 
 impl ProviderWorker {
-    pub(super) fn start() -> Result<Self> {
+    pub(crate) fn start() -> Result<Self> {
         Self::start_with_limits(wren_scheduling::RuntimeLimits::default())
     }
 
@@ -243,19 +243,19 @@ impl ProviderWorker {
         Ok(Self { sender: Some(sender), immediate_sender: Some(immediate_sender), results: receiver, join: Some(join) })
     }
 
-    pub(super) fn try_refresh(&self, refresh: ProviderRefresh) -> bool {
+    pub(crate) fn try_refresh(&self, refresh: ProviderRefresh) -> bool {
         self.sender.as_ref().is_some_and(|sender| sender.try_send(ProviderWorkerMessage::Refresh(Box::new(refresh))).is_ok())
     }
 
-    pub(super) fn try_complete(&self, completion: ProviderCompletion) -> bool {
+    pub(crate) fn try_complete(&self, completion: ProviderCompletion) -> bool {
         self.sender.as_ref().is_some_and(|sender| sender.try_send(ProviderWorkerMessage::Complete(Box::new(completion))).is_ok())
     }
 
-    pub(super) fn try_result(&self) -> Option<ProviderWorkerResult> {
+    pub(crate) fn try_result(&self) -> Option<ProviderWorkerResult> {
         self.results.try_recv().ok()
     }
 
-    pub(super) fn highlight_now(
+    pub(crate) fn highlight_now(
         &self,
         document_id: DocumentId,
         revision: DocumentRevision,
@@ -328,7 +328,7 @@ fn provider_actor_loop(
 }
 
 #[cfg(test)]
-pub(super) fn provider_loop(
+pub(crate) fn provider_loop(
     requests: mpsc::Receiver<ProviderWorkerMessage>,
     immediate_requests: mpsc::Receiver<ProviderWorkerMessage>,
     results: mpsc::SyncSender<ProviderWorkerResult>,

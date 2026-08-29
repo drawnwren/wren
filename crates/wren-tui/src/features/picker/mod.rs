@@ -1,4 +1,6 @@
-use super::*;
+use crate::*;
+
+pub mod entrypoint;
 
 const GREP_PICKER_RESULT_LIMIT: usize = 10_000;
 
@@ -88,7 +90,7 @@ fn run_grep_picker_search(
 }
 
 impl App {
-    pub(super) fn start_file_picker(&mut self, query: &str) -> Result<()> {
+    pub(crate) fn start_file_picker(&mut self, query: &str) -> Result<()> {
         let output = Command::new("rg").args(["--files", "--null"]).output().context("enumerate workspace files with rg")?;
         if !output.status.success() {
             bail!("file enumeration failed: {}", String::from_utf8_lossy(&output.stderr).trim());
@@ -104,7 +106,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn picker_overlay(&self) -> Option<PickerOverlay> {
+    pub(crate) fn picker_overlay(&self) -> Option<PickerOverlay> {
         let prompt = self.prompt.as_ref().filter(|prompt| prompt.kind.is_picker())?;
         let source = prompt.kind.picker_source()?;
         let title = match source {
@@ -178,7 +180,7 @@ impl App {
         Some((item.path()?.to_path_buf(), item.location().cloned()))
     }
 
-    pub(super) fn refresh_picker_preview(&mut self) {
+    pub(crate) fn refresh_picker_preview(&mut self) {
         self.picker_preview_scroll = 0;
         self.picker_preview_highlight_line = None;
         self.picker_preview_decorations.clear();
@@ -256,12 +258,12 @@ impl App {
         }
     }
 
-    pub(super) fn start_file_browser(&mut self) -> Result<()> {
+    pub(crate) fn start_file_browser(&mut self) -> Result<()> {
         let directory = env::current_dir().context("locate current directory")?;
         self.start_file_browser_at(&directory)
     }
 
-    pub(super) fn start_file_browser_at(&mut self, directory: &Path) -> Result<()> {
+    pub(crate) fn start_file_browser_at(&mut self, directory: &Path) -> Result<()> {
         let directory = std::fs::canonicalize(directory).with_context(|| format!("open browser directory {}", directory.display()))?;
         let mut entries = std::fs::read_dir(&directory)
             .with_context(|| format!("read browser directory {}", directory.display()))?
@@ -273,7 +275,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn browse_parent(&mut self) -> Result<()> {
+    pub(crate) fn browse_parent(&mut self) -> Result<()> {
         let parent = self.picker_directory.as_deref().and_then(Path::parent).map(Path::to_path_buf);
         if let Some(parent) = parent {
             self.start_file_browser_at(&parent)?;
@@ -281,7 +283,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn start_buffer_picker(&mut self) -> Result<()> {
+    pub(crate) fn start_buffer_picker(&mut self) -> Result<()> {
         self.picker_directory = None;
         let candidates = std::iter::once(&self.active)
             .chain(self.inactive.iter())
@@ -296,7 +298,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn start_recent_picker(&mut self) -> Result<()> {
+    pub(crate) fn start_recent_picker(&mut self) -> Result<()> {
         let candidates = self.recent_files.iter().filter(|path| path.exists()).cloned().map(PickerItem::Path).collect::<Vec<_>>();
         if candidates.is_empty() {
             return self.set_message("oldfiles is empty".to_owned());
@@ -305,7 +307,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn start_jumplist_picker(&mut self) -> Result<()> {
+    pub(crate) fn start_jumplist_picker(&mut self) -> Result<()> {
         self.quickfix = if self.jump_history.is_empty() {
             let Some(path) = self.active.document.presentation_path().map(Path::to_path_buf) else {
                 return self.set_message("jumplist has no named locations".to_owned());
@@ -340,13 +342,13 @@ impl App {
         self.start_location_picker(PickerSource::Jumps, "")
     }
 
-    pub(super) fn start_diagnostic_picker(&mut self) -> Result<()> {
+    pub(crate) fn start_diagnostic_picker(&mut self) -> Result<()> {
         self.refresh_diagnostics()?;
         self.quickfix.clone_from(&self.diagnostics);
         self.start_location_picker(PickerSource::Diagnostics, "")
     }
 
-    pub(super) fn start_location_picker(&mut self, source: PickerSource, query: &str) -> Result<()> {
+    pub(crate) fn start_location_picker(&mut self, source: PickerSource, query: &str) -> Result<()> {
         if self.quickfix.is_empty() {
             self.message = match source {
                 PickerSource::Jumps => "jumplist is empty".to_owned(),
@@ -369,12 +371,12 @@ impl App {
         if source == PickerSource::Grep { self.update_grep_picker() } else { self.update_picker() }
     }
 
-    pub(super) fn start_grep_picker(&mut self, query: &str) -> Result<()> {
+    pub(crate) fn start_grep_picker(&mut self, query: &str) -> Result<()> {
         self.begin_picker(PickerSource::Grep, query, Vec::new(), None);
         Ok(())
     }
 
-    pub(super) fn update_prompt_picker(&mut self) -> Result<()> {
+    pub(crate) fn update_prompt_picker(&mut self) -> Result<()> {
         match self.prompt.as_ref().map(|prompt| prompt.kind) {
             Some(PromptKind::Picker(
                 PickerSource::Files | PickerSource::Browser | PickerSource::Buffers | PickerSource::Recent | PickerSource::Jumps | PickerSource::Diagnostics,
@@ -395,7 +397,7 @@ impl App {
         }
     }
 
-    pub(super) fn update_inccommand_preview(&mut self) {
+    pub(crate) fn update_inccommand_preview(&mut self) {
         let Some(command) = self.prompt.as_ref().filter(|prompt| prompt.kind == PromptKind::Command).map(|prompt| prompt.buffer.clone()) else {
             return;
         };
@@ -437,7 +439,7 @@ impl App {
         self.message = format!("inccommand: {}", substitution_message(transaction.edit_count(), true, &text, &transaction));
     }
 
-    pub(super) fn update_picker(&mut self) {
+    pub(crate) fn update_picker(&mut self) {
         let Some(query) = self.prompt.as_ref().filter(|prompt| prompt.kind.is_picker()).map(|prompt| prompt.buffer.clone()) else {
             return;
         };
@@ -450,7 +452,7 @@ impl App {
         self.refresh_picker_preview();
     }
 
-    pub(super) fn update_grep_picker(&mut self) {
+    pub(crate) fn update_grep_picker(&mut self) {
         let Some(query) = self.prompt.as_ref().filter(|prompt| prompt.kind == PromptKind::Picker(PickerSource::Grep)).map(|prompt| prompt.buffer.clone())
         else {
             return;
@@ -484,7 +486,7 @@ impl App {
         self.grep_due = Some(Instant::now() + Duration::from_millis(50));
     }
 
-    pub(super) fn cancel_grep_picker(&mut self) {
+    pub(crate) fn cancel_grep_picker(&mut self) {
         self.grep_due = None;
         self.grep_pending = None;
         if let Some(task) = self.grep_task.take() {
@@ -492,7 +494,7 @@ impl App {
         }
     }
 
-    pub(super) fn poll_grep_picker(&mut self) -> bool {
+    pub(crate) fn poll_grep_picker(&mut self) -> bool {
         let mut changed = false;
         if let Some(task) = &self.grep_task {
             let result = match poll_channel(&task.receiver) {
@@ -534,7 +536,7 @@ impl App {
         changed
     }
 
-    pub(super) fn open_selected_picker(&mut self, source: PickerSource, query: &str) -> Result<()> {
+    pub(crate) fn open_selected_picker(&mut self, source: PickerSource, query: &str) -> Result<()> {
         let item = self.picker_items.get(self.picker_index).cloned().ok_or_else(|| anyhow!("no picker matches for {query:?}"))?;
         match item {
             PickerItem::Path(path) if source == PickerSource::Browser && path.is_dir() => self.start_file_browser_at(&path),
@@ -547,7 +549,7 @@ impl App {
         }
     }
 
-    pub(super) fn resume_picker(&mut self) -> Result<()> {
+    pub(crate) fn resume_picker(&mut self) -> Result<()> {
         let query = self.last_picker_query.clone();
         match self.last_picker_source.unwrap_or(PickerSource::Files) {
             PickerSource::Files => self.start_file_picker(&query),
@@ -560,14 +562,14 @@ impl App {
         }
     }
 
-    pub(super) fn word_under_cursor(&self) -> Option<String> {
+    pub(crate) fn word_under_cursor(&self) -> Option<String> {
         let text = self.active.editor.contents();
         let cursor = self.active.editor.primary_cursor().min(text.len());
         let range = identifier_range(&text, cursor);
         (!range.is_empty()).then(|| text[range].to_owned())
     }
 
-    pub(super) fn move_picker(&mut self, direction: isize) {
+    pub(crate) fn move_picker(&mut self, direction: isize) {
         let length = self.picker_items.len();
         self.picker_index = match (length, direction.is_negative()) {
             (0, _) => 0,
@@ -578,7 +580,7 @@ impl App {
         self.refresh_picker_preview();
     }
 
-    pub(super) fn update_picker_message(&mut self) {
+    pub(crate) fn update_picker_message(&mut self) {
         let Some(selected) = self.picker_items.get(self.picker_index) else {
             self.message = match self.prompt.as_ref().and_then(|prompt| prompt.kind.picker_source()) {
                 Some(PickerSource::Grep) => "no grep matches",
@@ -620,17 +622,17 @@ impl App {
         };
     }
 
-    pub(super) fn buffer(&self, buffer_id: BufferId) -> Option<&BufferState> {
+    pub(crate) fn buffer(&self, buffer_id: BufferId) -> Option<&BufferState> {
         if self.active.buffer_id == buffer_id { Some(&self.active) } else { self.inactive.iter().find(|buffer| buffer.buffer_id == buffer_id) }
     }
 
-    pub(super) fn move_prompt_history(&mut self, direction: isize) {
+    pub(crate) fn move_prompt_history(&mut self, direction: isize) {
         let Some(prompt) = &self.prompt else {
             return;
         };
         let history = match prompt.kind {
-            PromptKind::Command => &self.client_state.command_history,
-            PromptKind::Search(_) => &self.client_state.search_history,
+            PromptKind::Command => self.client_state.command_history(),
+            PromptKind::Search(_) => self.client_state.search_history(),
             PromptKind::Expression | PromptKind::Picker(_) | PromptKind::Rename | PromptKind::ConditionalBreakpoint => {
                 return;
             }

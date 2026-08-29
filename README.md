@@ -81,6 +81,7 @@ boundaries are exercised by integration and crash-recovery tests.
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings -D unsafe-code
 python3 scripts/layer-check.py
+python3 scripts/architecture-check.py
 cargo run -p wren-conformance --locked -- --check-determinism
 cargo run -p wren-conformance --locked -- --check-wren
 cargo run -p wren-latency --locked --release -- --iterations 10000 --gate

@@ -1,0 +1,49 @@
+# Narrow, explicit architecture exceptions. Adding a row is an architecture
+# change and must be reviewed with the same bar as an ADR.
+
+[[shared_root]]
+path = "crates/wren-tui/src/lib.rs"
+reason = "Host process, buffer replica, and event loop remain the typed box"
+
+[[shared_root]]
+path = "crates/wren-tui/src/app/commands.rs"
+reason = "Closed Ex v1 dispatch stays in the host until it is a generated lowering"
+
+[[shared_root]]
+path = "crates/wren-tui/src/app/input.rs"
+reason = "Physical input decoding is host behavior"
+
+[[shared_root]]
+path = "crates/wren-tui/src/app/interaction.rs"
+reason = "View-local input routing is host behavior"
+
+[[shared_root]]
+path = "crates/wren-tui/src/app/lifecycle.rs"
+reason = "Session attach and durable restore are host behavior"
+
+[[shared_root]]
+path = "crates/wren-tui/src/app/editor_state.rs"
+reason = "Save, merge, and substitution are editor-core host commands"
+
+[[shared_root]]
+path = "crates/wren-tui/src/app/providers.rs"
+reason = "Provider demand and decoration mapping are host scheduling"
+
+[[shared_root]]
+path = "crates/wren-tui/src/app/terminal.rs"
+reason = "PTY surface and formatter runner are host I/O"
+
+[[host_uses_feature]]
+from = "crates/wren-tui/src/lib.rs"
+to = "features/git"
+reason = "Buffer open still materializes Git baseline fields on the replica"
+
+[[host_uses_feature]]
+from = "crates/wren-tui/src/host/workspace.rs"
+to = "git"
+reason = "Workspace root resolution uses Git toplevel as a host primitive"
+
+[[feature_imports]]
+from = "picker"
+to = "git"
+reason = "reserved: live grep currently uses the host Git-root primitive, not the git feature"

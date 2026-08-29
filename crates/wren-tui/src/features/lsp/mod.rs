@@ -1,5 +1,8 @@
-use super::*;
+use crate::*;
 use ls_types::{Location, LocationLink, Range as LspRange, SemanticTokens, Uri};
+
+pub mod actions;
+pub mod entrypoint;
 
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
@@ -11,16 +14,16 @@ enum LspLocations {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct LanguageServerInvocation {
-    pub(super) program: String,
-    pub(super) arguments: Vec<String>,
-    pub(super) language_id: String,
-    pub(super) initialization_options: serde_json::Value,
-    pub(super) settings: serde_json::Value,
+pub(crate) struct LanguageServerInvocation {
+    pub(crate) program: String,
+    pub(crate) arguments: Vec<String>,
+    pub(crate) language_id: String,
+    pub(crate) initialization_options: serde_json::Value,
+    pub(crate) settings: serde_json::Value,
 }
 
 #[cfg(test)]
-pub(super) fn spawn_lsp_client(
+pub(crate) fn spawn_lsp_client(
     server: &LanguageServerInvocation,
     path: &Path,
     root: &Path,
@@ -31,7 +34,7 @@ pub(super) fn spawn_lsp_client(
     spawn_lsp_client_cancellable(server, path, root, revision, text, environment, Arc::new(AtomicBool::new(false)))
 }
 
-pub(super) fn spawn_lsp_client_cancellable(
+pub(crate) fn spawn_lsp_client_cancellable(
     server: &LanguageServerInvocation,
     path: &Path,
     root: &Path,
@@ -90,26 +93,26 @@ fn client_capabilities() -> serde_json::Value {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct SemanticTokenLegend {
-    pub(super) token_types: Vec<String>,
-    pub(super) token_modifiers: Vec<String>,
+pub(crate) struct SemanticTokenLegend {
+    pub(crate) token_types: Vec<String>,
+    pub(crate) token_modifiers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct LspNavigationCapabilities {
-    pub(super) declaration: bool,
-    pub(super) definition: bool,
-    pub(super) implementation: bool,
-    pub(super) references: bool,
+pub(crate) struct LspNavigationCapabilities {
+    pub(crate) declaration: bool,
+    pub(crate) definition: bool,
+    pub(crate) implementation: bool,
+    pub(crate) references: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct LspCapabilities {
-    pub(super) semantic_legend: Option<SemanticTokenLegend>,
-    pub(super) navigation: LspNavigationCapabilities,
+pub(crate) struct LspCapabilities {
+    pub(crate) semantic_legend: Option<SemanticTokenLegend>,
+    pub(crate) navigation: LspNavigationCapabilities,
 }
 
-pub(super) fn lsp_capabilities(initialize: &serde_json::Value) -> LspCapabilities {
+pub(crate) fn lsp_capabilities(initialize: &serde_json::Value) -> LspCapabilities {
     let provider_enabled = |name: &str| {
         initialize
             .get("capabilities")
@@ -127,7 +130,7 @@ pub(super) fn lsp_capabilities(initialize: &serde_json::Value) -> LspCapabilitie
     }
 }
 
-pub(super) fn semantic_token_legend(initialize: &serde_json::Value) -> Option<SemanticTokenLegend> {
+pub(crate) fn semantic_token_legend(initialize: &serde_json::Value) -> Option<SemanticTokenLegend> {
     let legend = initialize.pointer("/capabilities/semanticTokensProvider/legend")?;
     Some(SemanticTokenLegend {
         token_types: legend.get("tokenTypes")?.as_array()?.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect(),
@@ -135,7 +138,7 @@ pub(super) fn semantic_token_legend(initialize: &serde_json::Value) -> Option<Se
     })
 }
 
-pub(super) fn parse_semantic_tokens(text: &str, response: &serde_json::Value, legend: &SemanticTokenLegend) -> Vec<HighlightSpan> {
+pub(crate) fn parse_semantic_tokens(text: &str, response: &serde_json::Value, legend: &SemanticTokenLegend) -> Vec<HighlightSpan> {
     let Ok(Some(tokens)) = serde_json::from_value::<Option<SemanticTokens>>(response.clone()) else {
         return Vec::new();
     };
@@ -203,7 +206,7 @@ fn lsp_position_byte_indexed(text: &str, line_starts: &[usize], line: u32, chara
     utf16_position_to_byte(text, line_starts, line, column).ok()
 }
 
-pub(super) fn language_server_invocation(path: Option<&Path>) -> Option<LanguageServerInvocation> {
+pub(crate) fn language_server_invocation(path: Option<&Path>) -> Option<LanguageServerInvocation> {
     let path = path?;
     let language = bundled_language_id(path)?;
     let profile = language_tool_profile(language)?.server.as_ref()?;
@@ -235,7 +238,7 @@ pub(super) fn language_server_invocation(path: Option<&Path>) -> Option<Language
     .into()
 }
 
-pub(super) fn nixd_nixpkgs_expression(config: Option<&Path>, input: &str) -> String {
+pub(crate) fn nixd_nixpkgs_expression(config: Option<&Path>, input: &str) -> String {
     config.map_or_else(
         || "import <nixpkgs> { }".to_owned(),
         |config| {
@@ -247,7 +250,7 @@ pub(super) fn nixd_nixpkgs_expression(config: Option<&Path>, input: &str) -> Str
     )
 }
 
-pub(super) fn python_interpreter(path: &Path) -> Option<String> {
+pub(crate) fn python_interpreter(path: &Path) -> Option<String> {
     env::var_os("VIRTUAL_ENV")
         .map(PathBuf::from)
         .map(|directory| directory.join("bin/python"))
@@ -264,7 +267,7 @@ pub(super) fn python_interpreter(path: &Path) -> Option<String> {
         .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
-pub(super) fn nixd_expression_path() -> Option<PathBuf> {
+pub(crate) fn nixd_expression_path() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(config) = env::var_os("XDG_CONFIG_HOME") {
         candidates.push(PathBuf::from(config).join("nvim/nixd/_nixd-expr.nix"));
@@ -277,12 +280,12 @@ pub(super) fn nixd_expression_path() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-pub(super) fn file_uri(path: &Path) -> String {
+pub(crate) fn file_uri(path: &Path) -> String {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Uri::from_file_path(path).map_or_else(String::new, |uri| uri.as_str().to_owned())
 }
 
-pub(super) fn path_from_file_uri(uri: &str) -> Result<PathBuf> {
+pub(crate) fn path_from_file_uri(uri: &str) -> Result<PathBuf> {
     let uri = uri.parse::<Uri>()?;
     if uri.scheme().as_str() != "file" {
         bail!("unsupported non-file LSP URI {}", uri.as_str());
@@ -290,7 +293,7 @@ pub(super) fn path_from_file_uri(uri: &str) -> Result<PathBuf> {
     uri.to_file_path().map(std::borrow::Cow::into_owned).ok_or_else(|| anyhow!("file LSP URI omitted a path: {}", uri.as_str()))
 }
 
-pub(super) fn parse_lsp_locations(value: &serde_json::Value) -> Result<Vec<QuickfixEntry>> {
+pub(crate) fn parse_lsp_locations(value: &serde_json::Value) -> Result<Vec<QuickfixEntry>> {
     if value.is_null() {
         return Ok(Vec::new());
     }
@@ -314,7 +317,7 @@ fn quickfix_location(uri: &Uri, range: LspRange) -> Result<QuickfixEntry> {
         .with_end(range.end.line as usize + 1, range.end.character as usize + 1))
 }
 
-pub(super) fn render_lsp_text(value: &serde_json::Value) -> String {
+pub(crate) fn render_lsp_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => String::new(),
         serde_json::Value::String(value) => value.clone(),
@@ -329,11 +332,11 @@ pub(super) fn render_lsp_text(value: &serde_json::Value) -> String {
     }
 }
 
-pub(super) fn expand_lsp_snippet(snippet: &str) -> String {
+pub(crate) fn expand_lsp_snippet(snippet: &str) -> String {
     expand_lsp_snippet_with_stops(snippet).0
 }
 
-pub(super) fn expand_lsp_snippet_with_stops(snippet: &str) -> (String, Vec<Range<usize>>) {
+pub(crate) fn expand_lsp_snippet_with_stops(snippet: &str) -> (String, Vec<Range<usize>>) {
     let bytes = snippet.as_bytes();
     let mut output = String::new();
     let mut stops = Vec::new();

@@ -46,10 +46,10 @@ use wren_session::{DocumentEncoding, LocalDocument, LocalWal, MutationOutbox, Op
 use wren_term::{ClipboardSelection, MouseAction, SystemTerminalBackend, TerminaBackend, TerminalDimensions, TerminalInput, TerminalKey, TerminalKeyCode};
 use wren_text::{DefaultText, TextStore};
 use wren_types::{
-    Anchor, Bias, BufferId, ClientId, ClientMutation, ClientSequence, CommandClass, CommandSchema, CommandTask, CommandTaskId, DocumentClass, DocumentId,
-    DocumentMutation, DocumentRevision, DurableJumpEntry, Edit, EditProposal, Effects, Freshness, FreshnessKey, LanguageBundle, MutationId, Priority,
-    ProviderDemand, SemanticGroupId, SemanticGroupKind, SessionId, StateDelta, Transaction, identifier_prefix_start, identifier_range, merge_ranges,
-    ranges_overlap, stable_hash,
+    Anchor, Bias, BufferId, ClientId, ClientMutation, ClientSequence, CommandTask, CommandTaskId, DocumentClass, DocumentId, DocumentMutation,
+    DocumentRevision, DurableJumpEntry, Edit, EditProposal, Effects, Freshness, FreshnessKey, LanguageBundle, MutationId, Priority, ProviderDemand,
+    SemanticGroupId, SemanticGroupKind, SessionId, StateDelta, Transaction, identifier_prefix_start, identifier_range, merge_ranges, ranges_overlap,
+    stable_hash,
 };
 #[cfg(test)]
 use wren_view::CatppuccinPalette;
@@ -73,11 +73,13 @@ use syntax::*;
 mod tooling;
 use tooling::*;
 
-mod git;
-use git::*;
+mod host;
+pub use host::Host;
+use host::{git_branch_for, git_root_for};
 
-mod lsp;
-use lsp::*;
+mod features;
+use features::git::{byte_range_of_lines, git_apply_patch, git_ex_program, git_index_contents, git_path_tracked, make_git_patch, select_git_hunk};
+use features::lsp::*;
 
 mod persistence;
 use persistence::*;
@@ -88,8 +90,6 @@ use startup::{ANIMATION_FRAME_PERIOD as STARTUP_ANIMATION_FRAME_PERIOD, StartupS
 mod omp_acp;
 use omp_acp::{OmpAcpBridgeEvent, OmpAcpObserver};
 
-#[path = "app/agent.rs"]
-mod app_agent;
 #[path = "app/commands.rs"]
 mod app_commands;
 #[path = "app/editor_state.rs"]
@@ -100,10 +100,6 @@ mod app_input;
 mod app_interaction;
 #[path = "app/lifecycle.rs"]
 mod app_lifecycle;
-#[path = "app/lsp_actions.rs"]
-mod app_lsp_actions;
-#[path = "app/picker.rs"]
-mod app_picker;
 #[path = "app/providers.rs"]
 mod app_providers;
 #[path = "app/terminal.rs"]
@@ -1078,7 +1074,7 @@ fn load_theme() -> (EditorTheme, String) {
     (palette, message)
 }
 
-fn parse_catppuccin_flavor(value: &str) -> Option<CatppuccinFlavor> {
+pub(crate) fn parse_catppuccin_flavor(value: &str) -> Option<CatppuccinFlavor> {
     let value = value.to_ascii_lowercase();
     let value = value.strip_prefix("catppuccin-").unwrap_or(&value);
     if value == "catppuccin" { Some(CatppuccinFlavor::Mocha) } else { value.parse().ok() }
@@ -1091,20 +1087,6 @@ struct RuntimeBinding {
     description: Box<str>,
 }
 
-struct NativeCommand {
-    sequence: &'static str,
-    name: &'static str,
-    description: &'static str,
-    class: CommandClass,
-    execute: fn(&mut App) -> Result<()>,
-}
-
-impl NativeCommand {
-    const fn new(sequence: &'static str, name: &'static str, description: &'static str, class: CommandClass, execute: fn(&mut App) -> Result<()>) -> Self {
-        Self { sequence, name, description, class, execute }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct RuntimeKeymap {
     leader: BTreeMap<Box<str>, RuntimeBinding>,
@@ -1114,47 +1096,38 @@ struct RuntimeKeymap {
 impl RuntimeKeymap {
     fn defaults() -> Self {
         let mut leader = BTreeMap::new();
-        for command in NATIVE_COMMANDS {
+        for command in features::discovered_commands() {
             leader.insert(
-                Box::<str>::from(command.sequence),
-                RuntimeBinding { execute: command.execute, when: None, description: Box::<str>::from(command.description) },
+                Box::<str>::from(command.decl.sequence),
+                RuntimeBinding { execute: command.execute, when: None, description: Box::<str>::from(command.decl.description) },
             );
         }
-        Self {
-            leader,
-            groups: [
-                ("f", "find"),
-                ("d", "debug"),
-                ("g", "git"),
-                ("h", "haskell"),
-                ("r", "repl"),
-                ("c", "code"),
-                ("e", "evaluate/diagnostic"),
-                ("w", "write/workspace"),
-                ("j", "jump"),
-            ]
-            .into_iter()
-            .map(|(prefix, description)| (prefix.into(), description.into()))
-            .collect(),
+        let mut groups = BTreeMap::new();
+        for entrypoint in features::discovered_entrypoints() {
+            for group in entrypoint.keymap_groups {
+                groups.insert(Box::<str>::from(group.prefix), Box::<str>::from(group.description));
+            }
         }
+        Self { leader, groups }
     }
 
     fn overlay_user_config(&mut self, source: &str) -> Result<()> {
-        let schemas = native_command_schemas();
+        let schemas = features::command_schemas();
         let registry = CommandRegistry::new(schemas.clone());
         let parsed: wren_config::Config = toml::from_str(source).context("parse user configuration")?;
         let config =
             parse_and_validate(source, &registry, WorkspaceTrust::Trusted { executable_hash: executable_hash(&parsed) }).map_err(|error| anyhow!(error))?;
         let descriptions: BTreeMap<&str, &str> = schemas.iter().map(|schema| (schema.name.as_ref(), schema.description.as_ref())).collect();
+        let commands = features::discovered_commands();
         if let Some(bindings) = config.keys.get("normal") {
             for (keys, binding) in bindings {
                 let Some(sequence) = normalize_leader_sequence(keys) else {
                     continue;
                 };
                 let invocation = registry.validate(&binding.command, &binding.args).map_err(|error| anyhow!(error))?;
-                let command = NATIVE_COMMANDS
+                let command = commands
                     .iter()
-                    .find(|command| command.name == invocation.command.as_ref())
+                    .find(|command| command.decl.name == invocation.command.as_ref())
                     .ok_or_else(|| anyhow!("validated command {} has no runtime implementation", invocation.command))?;
                 let description = descriptions.get(binding.command.as_str()).copied().unwrap_or(binding.command.as_str());
                 self.leader.insert(
@@ -1165,75 +1138,6 @@ impl RuntimeKeymap {
         }
         Ok(())
     }
-}
-
-const NATIVE_COMMANDS: &[NativeCommand] = &[
-    NativeCommand::new(" ", "selection.line", "select line", CommandClass::Realtime, |app| {
-        app.dispatch_key(KeyEvent::character('V'));
-        Ok(())
-    }),
-    NativeCommand::new("q", "editor.quit", "quit", CommandClass::Realtime, |app| app.execute_ex("q")),
-    NativeCommand::new("w", "file.write", "write", CommandClass::Task, |app| app.save(None)),
-    NativeCommand::new("x", "search.clear", "clear search", CommandClass::Realtime, |app| {
-        app.search_highlight = false;
-        app.message.clear();
-        Ok(())
-    }),
-    NativeCommand::new("b", "picker.buffers", "buffers", CommandClass::Task, App::start_buffer_picker),
-    NativeCommand::new("a", "ai.chat", "OMP/ACP agent hub", CommandClass::Realtime, App::toggle_agent_sidebar),
-    NativeCommand::new("jj", "jump.ace", "visible character", CommandClass::Realtime, App::start_ace_jump),
-    NativeCommand::new("f", "format.document", "format", CommandClass::Task, App::format_active_language),
-    NativeCommand::new("ff", "picker.files", "files", CommandClass::Task, |app| app.start_file_picker("")),
-    NativeCommand::new("fb", "picker.browser", "file browser", CommandClass::Task, App::start_file_browser),
-    NativeCommand::new("f.", "picker.resume", "resume picker", CommandClass::Task, App::resume_picker),
-    NativeCommand::new("fo", "picker.recent", "recent files", CommandClass::Task, App::start_recent_picker),
-    NativeCommand::new("fr", "picker.grep", "grep Git root", CommandClass::Task, |app| app.start_grep_picker("")),
-    NativeCommand::new("fw", "picker.grep_word", "grep word", CommandClass::Task, App::start_grep_word_picker),
-    NativeCommand::new("fj", "picker.jumplist", "jumplist", CommandClass::Task, App::start_jumplist_picker),
-    NativeCommand::new("fd", "picker.diagnostics", "diagnostics", CommandClass::Task, App::start_diagnostic_picker),
-    NativeCommand::new("e", "diagnostic.show", "diagnostic float", CommandClass::Realtime, App::show_cursor_diagnostic),
-    NativeCommand::new("ea", "repl.evaluate", "evaluate selection", CommandClass::Task, App::evaluate_in_repl),
-    NativeCommand::new("dt", "debug.toggle", "toggle UI", CommandClass::Task, App::toggle_debug_ui),
-    NativeCommand::new("db", "debug.breakpoint", "breakpoint", CommandClass::Task, |app| app.toggle_breakpoint(None)),
-    NativeCommand::new("dB", "debug.conditional_breakpoint", "conditional breakpoint", CommandClass::Task, App::open_conditional_breakpoint_prompt),
-    NativeCommand::new("dl", "debug.repl", "REPL", CommandClass::Task, App::open_debug_repl),
-    NativeCommand::new("dc", "debug.continue", "continue", CommandClass::Task, |app| app.run_debug_action("dc")),
-    NativeCommand::new("ds", "debug.step_into", "step into", CommandClass::Task, |app| app.run_debug_action("ds")),
-    NativeCommand::new("dn", "debug.step_over", "step over", CommandClass::Task, |app| app.run_debug_action("dn")),
-    NativeCommand::new("do", "debug.step_out", "step out", CommandClass::Task, |app| app.run_debug_action("do")),
-    NativeCommand::new("dr", "debug.restart", "restart", CommandClass::Task, |app| app.run_debug_action("dr")),
-    NativeCommand::new("gs", "git.stage_hunk", "stage hunk", CommandClass::Task, App::git_stage_hunk),
-    NativeCommand::new("gr", "git.reset_hunk", "reset hunk", CommandClass::Task, App::git_reset_hunk),
-    NativeCommand::new("gS", "git.stage_buffer", "stage buffer", CommandClass::Task, App::git_stage_buffer),
-    NativeCommand::new("gu", "git.undo_stage", "undo stage", CommandClass::Task, App::git_undo_stage_hunk),
-    NativeCommand::new("gp", "git.preview_hunk", "preview hunk", CommandClass::Task, App::git_preview_hunk),
-    NativeCommand::new("gb", "git.blame_line", "blame line", CommandClass::Task, App::git_blame_line),
-    NativeCommand::new("gd", "git.diff_index", "diff index", CommandClass::Task, App::git_diff_index),
-    NativeCommand::new("rn", "lsp.rename", "rename", CommandClass::Task, App::open_rename_prompt),
-    NativeCommand::new("ca", "lsp.code_action", "code action", CommandClass::Task, App::lsp_code_action),
-    NativeCommand::new("D", "lsp.type_definition", "type definition", CommandClass::Task, |app| {
-        app.dispatch_lsp_cursor_request(PendingLspRequest::TYPE_DEFINITION)
-    }),
-    NativeCommand::new("Wa", "workspace.add_folder", "add workspace folder", CommandClass::Realtime, |app| {
-        app.lsp_workspace_folder("workspace/didChangeWorkspaceFolders", true)
-    }),
-    NativeCommand::new("Wr", "workspace.remove_folder", "remove workspace folder", CommandClass::Realtime, |app| {
-        app.lsp_workspace_folder("workspace/didChangeWorkspaceFolders", false)
-    }),
-    NativeCommand::new("Wl", "workspace.list_folders", "list workspace folders", CommandClass::Realtime, App::list_workspace_folders),
-    NativeCommand::new("hw", "haskell.hoogle", "Hoogle", CommandClass::Task, App::open_hoogle),
-    NativeCommand::new("hs", "haskell.signature", "signature", CommandClass::Task, App::hoogle_signature),
-    NativeCommand::new("hl", "haskell.code_lens", "code lens", CommandClass::Task, App::lsp_code_lens),
-    NativeCommand::new("rr", "haskell.repl_package", "package GHCi", CommandClass::Task, |app| app.open_haskell_repl(true)),
-    NativeCommand::new("rf", "haskell.repl_file", "file GHCi", CommandClass::Task, |app| app.open_haskell_repl(false)),
-    NativeCommand::new("rq", "haskell.repl_quit", "quit GHCi", CommandClass::Task, App::quit_repl),
-];
-
-fn native_command_schemas() -> Vec<CommandSchema> {
-    NATIVE_COMMANDS
-        .iter()
-        .map(|command| CommandSchema { name: command.name.into(), description: command.description.into(), class: command.class, arguments: Vec::new() })
-        .collect()
 }
 
 fn normalize_leader_sequence(keys: &str) -> Option<String> {
@@ -1554,6 +1458,24 @@ struct App {
     started_at: Instant,
     foreground_frame_pending: bool,
     quit: bool,
+}
+
+impl Host for App {
+    fn set_message(&mut self, message: impl Into<String>) -> Result<()> {
+        App::set_message(self, message)
+    }
+
+    fn show_error(&mut self, error: impl std::fmt::Display) {
+        App::show_error(self, error)
+    }
+
+    fn execute_ex(&mut self, input: &str) -> Result<()> {
+        App::execute_ex(self, input)
+    }
+
+    fn save_active(&mut self) -> Result<()> {
+        self.save(None)
+    }
 }
 
 #[derive(Debug, Clone)]

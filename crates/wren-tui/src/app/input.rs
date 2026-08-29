@@ -1,7 +1,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn handle_input(&mut self, input: TerminalInput) -> Result<()> {
+    pub(crate) fn handle_input(&mut self, input: TerminalInput) -> Result<()> {
         self.foreground_frame_pending = true;
         if self.save_conflict.is_some() {
             return match input {
@@ -77,7 +77,7 @@ impl App {
         self.agent_sidebar_visible && start.is_some_and(|start| column >= start)
     }
 
-    pub(super) fn handle_mouse_pointer(&mut self, layout: &ViewportLayout, action: MouseAction, column: usize, row: usize) -> Result<()> {
+    pub(crate) fn handle_mouse_pointer(&mut self, layout: &ViewportLayout, action: MouseAction, column: usize, row: usize) -> Result<()> {
         if self.agent_sidebar_at(column, layout.terminal_sidebar_column()) {
             if action == MouseAction::Click {
                 self.input_focus = InputFocus::Agent(AgentInputPrefix::None);
@@ -152,7 +152,7 @@ impl App {
         self.message.clear();
     }
 
-    pub(super) fn take_clipboard_writes(&mut self) -> Vec<(char, Box<str>)> {
+    pub(crate) fn take_clipboard_writes(&mut self) -> Vec<(char, Box<str>)> {
         let mut writes = self.active.editor.take_clipboard_writes();
         for buffer in &mut self.inactive {
             writes.extend(buffer.editor.take_clipboard_writes());
@@ -160,7 +160,7 @@ impl App {
         writes
     }
 
-    pub(super) fn clipboard_register_for_paste(&self, input: &TerminalInput) -> Option<char> {
+    pub(crate) fn clipboard_register_for_paste(&self, input: &TerminalInput) -> Option<char> {
         let TerminalInput::Key(key) = input else {
             return None;
         };
@@ -188,11 +188,11 @@ impl App {
         }
     }
 
-    pub(super) fn set_clipboard_register(&mut self, register: char, text: String) {
+    pub(crate) fn set_clipboard_register(&mut self, register: char, text: String) {
         self.active.editor.state_mut().set_register(register, text, false);
     }
 
-    pub(super) fn handle_prompt_key(&mut self, key: TerminalKey) -> Result<()> {
+    pub(crate) fn handle_prompt_key(&mut self, key: TerminalKey) -> Result<()> {
         if self.prompt_kind_is_picker() && self.handle_picker_prompt_key(key)? {
             return Ok(());
         }
@@ -280,11 +280,11 @@ impl App {
         self.prompt.as_ref().is_some_and(|prompt| prompt.kind == PromptKind::Picker(PickerSource::Browser) && prompt.buffer.is_empty())
     }
 
-    pub(super) fn prompt_kind_is_picker(&self) -> bool {
+    pub(crate) fn prompt_kind_is_picker(&self) -> bool {
         self.prompt.as_ref().is_some_and(|prompt| prompt.kind.is_picker())
     }
 
-    pub(super) fn begin_search_prompt(&mut self, kind: PromptKind) {
+    pub(crate) fn begin_search_prompt(&mut self, kind: PromptKind) {
         let previous_search = self.active.editor.last_search().map(|(pattern, direction)| (pattern.into(), direction));
         self.search_prompt_origin =
             Some(SearchPromptOrigin { cursor: self.active.editor.primary_cursor(), previous_search, previous_highlight: self.search_highlight });
@@ -292,7 +292,7 @@ impl App {
         self.message.clear();
     }
 
-    pub(super) fn synchronize_search(&mut self, pattern: &str, direction: SearchDirection, persist: bool) -> Result<()> {
+    pub(crate) fn synchronize_search(&mut self, pattern: &str, direction: SearchDirection, persist: bool) -> Result<()> {
         self.active.editor.set_search(pattern, direction)?;
         for buffer in &mut self.inactive {
             buffer.editor.set_search(pattern, direction)?;
@@ -308,7 +308,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn cancel_search_prompt(&mut self) -> Result<()> {
+    pub(crate) fn cancel_search_prompt(&mut self) -> Result<()> {
         if let Some(origin) = self.search_prompt_origin.take() {
             self.active.editor.set_cursor(origin.cursor);
             if let Some((pattern, direction)) = origin.previous_search {
@@ -323,7 +323,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn update_incremental_search(&mut self) -> Result<()> {
+    pub(crate) fn update_incremental_search(&mut self) -> Result<()> {
         let Some(prompt) = self.prompt.as_ref().filter(|prompt| prompt.kind.is_search()) else {
             return Ok(());
         };
@@ -367,7 +367,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn complete_prompt(&mut self) {
+    pub(crate) fn complete_prompt(&mut self) {
         let Some(prompt) = self.prompt.as_mut() else {
             return;
         };
@@ -409,7 +409,7 @@ impl App {
         }
     }
 
-    pub(super) fn execute_prompt(&mut self, prompt: Prompt) -> Result<()> {
+    pub(crate) fn execute_prompt(&mut self, prompt: Prompt) -> Result<()> {
         match prompt.kind {
             PromptKind::Command => {
                 self.after_effect(TransactionBatch::new(), vec![StateDelta::CommandHistory(prompt.buffer.clone().into())]);
@@ -461,7 +461,7 @@ impl App {
         }
     }
 
-    pub(super) fn handle_editor_key(&mut self, key: TerminalKey) -> Result<()> {
+    pub(crate) fn handle_editor_key(&mut self, key: TerminalKey) -> Result<()> {
         if self.ace_jump.is_some() {
             return self.handle_ace_jump_key(key);
         }
@@ -484,7 +484,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn handle_editor_popup_key(&mut self, key: TerminalKey) -> bool {
+    pub(crate) fn handle_editor_popup_key(&mut self, key: TerminalKey) -> bool {
         let Some(focused) = self.popup.as_ref().map(|popup| popup.cursor.is_some()) else {
             return false;
         };
@@ -514,7 +514,7 @@ impl App {
         true
     }
 
-    pub(super) fn close_editor_popup(&mut self) {
+    pub(crate) fn close_editor_popup(&mut self) {
         self.popup = None;
         self.popup_deadline = None;
     }
@@ -587,7 +587,7 @@ impl App {
         position_popup_cursor(popup, &widths, visible_rows, row, column);
     }
 
-    pub(super) fn cancel_normal_input(&mut self, key: TerminalKey) -> bool {
+    pub(crate) fn cancel_normal_input(&mut self, key: TerminalKey) -> bool {
         if self.active.editor.mode() != Mode::Normal || key.code != TerminalKeyCode::Escape {
             return false;
         }
@@ -603,7 +603,7 @@ impl App {
         self.leader_deadline = None;
     }
 
-    pub(super) fn handle_insert_completion_key(&mut self, key: TerminalKey) -> Result<bool> {
+    pub(crate) fn handle_insert_completion_key(&mut self, key: TerminalKey) -> Result<bool> {
         if self.active.editor.mode() != Mode::Insert {
             return Ok(false);
         }
@@ -649,13 +649,13 @@ impl App {
         Ok(true)
     }
 
-    pub(super) fn clear_completion(&mut self) {
+    pub(crate) fn clear_completion(&mut self) {
         self.completion = None;
         self.completion_selected = false;
         self.completion_documentation_scroll = 0;
     }
 
-    pub(super) fn handle_pending_leader(&mut self, key: TerminalKey) -> Result<bool> {
+    pub(crate) fn handle_pending_leader(&mut self, key: TerminalKey) -> Result<bool> {
         if self.leader_keys.is_none() {
             return Ok(false);
         }
@@ -674,7 +674,7 @@ impl App {
         Ok(false)
     }
 
-    pub(super) fn handle_normal_prefix(&mut self, key: TerminalKey) -> Result<bool> {
+    pub(crate) fn handle_normal_prefix(&mut self, key: TerminalKey) -> Result<bool> {
         if self.active.editor.mode() != Mode::Normal {
             return Ok(false);
         }
@@ -718,7 +718,7 @@ impl App {
         Ok(false)
     }
 
-    pub(super) fn handle_normal_prefix_pair(&mut self, prefix: char, character: char, key: TerminalKey) -> Result<bool> {
+    pub(crate) fn handle_normal_prefix_pair(&mut self, prefix: char, character: char, key: TerminalKey) -> Result<bool> {
         let Some(binding) = prefix_binding(prefix, character) else {
             if prefix == '\u{17}' {
                 self.message = "unknown Ctrl-W command".to_owned();
@@ -812,7 +812,7 @@ impl App {
         }
     }
 
-    pub(super) fn handle_normal_key(&mut self, key: TerminalKey) -> Result<bool> {
+    pub(crate) fn handle_normal_key(&mut self, key: TerminalKey) -> Result<bool> {
         match (key.control(), key.alt() || key.super_key(), key.code) {
             (true, _, TerminalKeyCode::Char('c' | 'C')) => Ok(self.interrupt_editor()),
             (true, _, TerminalKeyCode::Char('s' | 'S')) => {
@@ -958,7 +958,7 @@ impl App {
         Ok(true)
     }
 
-    pub(super) fn handle_leader_character(&mut self, character: char) -> Result<()> {
+    pub(crate) fn handle_leader_character(&mut self, character: char) -> Result<()> {
         let mut sequence = self.leader_keys.take().unwrap_or_default();
         self.leader_deadline = None;
         self.close_editor_popup();
@@ -982,7 +982,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn binding_enabled(&self, binding: &RuntimeBinding) -> bool {
+    pub(crate) fn binding_enabled(&self, binding: &RuntimeBinding) -> bool {
         let Some(condition) = &binding.when else {
             return true;
         };
@@ -999,12 +999,12 @@ impl App {
         matches!(evaluate_expression(condition, &context), Ok(Value::Bool(true)))
     }
 
-    pub(super) fn start_grep_word_picker(&mut self) -> Result<()> {
+    pub(crate) fn start_grep_word_picker(&mut self) -> Result<()> {
         let word = self.word_under_cursor().unwrap_or_default();
         if word.is_empty() { self.set_message("no word under cursor".to_owned()) } else { self.start_grep_picker(&word) }
     }
 
-    pub(super) fn toggle_debug_ui(&mut self) -> Result<()> {
+    pub(crate) fn toggle_debug_ui(&mut self) -> Result<()> {
         self.debug_ui_visible = !self.debug_ui_visible;
         let state = if self.debug_ui_visible { "open" } else { "closed" };
         let breakpoints = self.breakpoints.values().map(BTreeMap::len).sum::<usize>();
@@ -1012,13 +1012,13 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn open_conditional_breakpoint_prompt(&mut self) -> Result<()> {
+    pub(crate) fn open_conditional_breakpoint_prompt(&mut self) -> Result<()> {
         self.prompt = Some(Prompt::new(PromptKind::ConditionalBreakpoint));
         self.message.clear();
         Ok(())
     }
 
-    pub(super) fn open_rename_prompt(&mut self) -> Result<()> {
+    pub(crate) fn open_rename_prompt(&mut self) -> Result<()> {
         self.prompt = Some(Prompt::new(PromptKind::Rename));
         self.message.clear();
         Ok(())

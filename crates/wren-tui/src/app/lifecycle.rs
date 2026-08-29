@@ -1,7 +1,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn open(path: Option<&Path>, line: Option<usize>) -> Result<Self> {
+    pub(crate) fn open(path: Option<&Path>, line: Option<usize>) -> Result<Self> {
         let (document, opened) = open_document(path)?;
         #[cfg(not(test))]
         let wal = document.presentation_path().map(LocalWal::for_document).transpose().context("locate recovery WAL")?;
@@ -15,7 +15,7 @@ impl App {
     }
 
     #[cfg(feature = "benchmarking")]
-    pub(super) fn open_with_benchmark_lsp(path: &Path, server: LanguageServerInvocation, acp_program: &Path) -> Result<Self> {
+    pub(crate) fn open_with_benchmark_lsp(path: &Path, server: LanguageServerInvocation, acp_program: &Path) -> Result<Self> {
         let (document, opened) = open_document(Some(path))?;
         let wal = document.presentation_path().map(LocalWal::for_document).transpose().context("locate recovery WAL")?;
         let mut app = Self::from_opened(document, opened, None, wal)?;
@@ -26,7 +26,7 @@ impl App {
         Ok(app)
     }
 
-    pub(super) fn from_opened(document: LocalDocument, opened: OpenedDocument, line: Option<usize>, wal: Option<LocalWal>) -> Result<Self> {
+    pub(crate) fn from_opened(document: LocalDocument, opened: OpenedDocument, line: Option<usize>, wal: Option<LocalWal>) -> Result<Self> {
         #[cfg(not(test))]
         wren_scheduling::mark_interactive();
         let buffer_id = BufferId::new(1);
@@ -38,8 +38,8 @@ impl App {
         if let Err(error) = apply_client_state(&mut active, &client_state) {
             messages.push(format!("client state: {error}"));
         }
-        let jump_history = client_state.jump_list.iter().filter(|entry| entry.path_hint.is_some()).cloned().collect::<Vec<_>>();
-        let jump_index = client_state.jump_index.filter(|index| *index < jump_history.len());
+        let jump_history = client_state.jump_list().iter().filter(|entry| entry.path_hint.is_some()).cloned().collect::<Vec<_>>();
+        let jump_index = client_state.jump_index().filter(|index| *index < jump_history.len());
         let root_workspace = env::current_dir().map(|path| std::fs::canonicalize(&path).unwrap_or(path)).unwrap_or_else(|_| PathBuf::from("."));
         let mutations = MutationWorker::start(&root_workspace)?;
         mutations.register(document_id, active.editor.frame().text.materialize_for_task().to_string(), !active.editor.is_dirty())?;
@@ -47,7 +47,7 @@ impl App {
         push_message(&mut messages, theme_message);
         let (keymap, keymap_message) = load_keymap();
         push_message(&mut messages, keymap_message);
-        let last_search_direction = if client_state.search_backward { SearchDirection::Backward } else { SearchDirection::Forward };
+        let last_search_direction = if client_state.search_backward() { SearchDirection::Backward } else { SearchDirection::Forward };
         let mut app = Self {
             active,
             inactive: Vec::new(),
@@ -152,7 +152,7 @@ impl App {
         Ok(app)
     }
 
-    pub(super) fn shows_startup_screen(&self) -> bool {
+    pub(crate) fn shows_startup_screen(&self) -> bool {
         !self.input_focus.is_terminal()
             && !self.prompt.as_ref().is_some_and(|prompt| prompt.kind.is_picker())
             && self.active.document.presentation_path().is_none()
@@ -168,7 +168,7 @@ impl App {
     /// The scratch editor is intentionally not a clone: `TextStore` clones may
     /// share mutable authority, while startup preparation must never touch the
     /// live document.
-    pub(super) fn prepare_realtime_paths(&mut self) -> Result<()> {
+    pub(crate) fn prepare_realtime_paths(&mut self) -> Result<()> {
         let source = "pub fn warm() { let value = 1; value }\n";
         let store = DefaultText::from_reader(Cursor::new(source.as_bytes())).context("create realtime preparation text store")?;
         let mut editor = Editor::new(store);
@@ -211,7 +211,7 @@ impl App {
     }
 }
 
-pub(super) fn open_document(path: Option<&Path>) -> Result<(LocalDocument, OpenedDocument)> {
+pub(crate) fn open_document(path: Option<&Path>) -> Result<(LocalDocument, OpenedDocument)> {
     path.map_or_else(|| Ok(LocalDocument::unnamed()), |path| LocalDocument::open_or_new(path).with_context(|| format!("open {}", path.display())))
 }
 

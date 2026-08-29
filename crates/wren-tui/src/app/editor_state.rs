@@ -1,7 +1,7 @@
 use super::*;
 
 impl App {
-    pub(super) fn start_task(
+    pub(crate) fn start_task(
         &mut self,
         affected_documents: Vec<DocumentId>,
         label: impl Into<Box<str>>,
@@ -17,7 +17,7 @@ impl App {
         self.set_message(format!("{started}{} running", task_id.get()))
     }
 
-    pub(super) fn save(&mut self, path: Option<&Path>) -> Result<()> {
+    pub(crate) fn save(&mut self, path: Option<&Path>) -> Result<()> {
         if self.tasks.is_document_blocked(self.active.document_id) {
             bail!("document has a pending TaskCommand; wait or cancel before saving");
         }
@@ -101,7 +101,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn handle_save_conflict_key(&mut self, key: TerminalKey) -> Result<bool> {
+    pub(crate) fn handle_save_conflict_key(&mut self, key: TerminalKey) -> Result<bool> {
         let Some(conflict) = self.save_conflict.clone() else {
             return Ok(false);
         };
@@ -277,12 +277,12 @@ impl App {
         Ok(current)
     }
 
-    pub(super) fn status_overlay(&self) -> Arc<StatusOverlay> {
+    pub(crate) fn status_overlay(&self) -> Arc<StatusOverlay> {
         let (line, column) = self.active.editor.cursor_line_column();
         self.status_overlay_at(line, column)
     }
 
-    pub(super) fn status_overlay_at(&self, line: usize, column: usize) -> Arc<StatusOverlay> {
+    pub(crate) fn status_overlay_at(&self, line: usize, column: usize) -> Arc<StatusOverlay> {
         let text = self.active.editor.text();
         let line_count = text.line_of_byte(text.len_bytes()).saturating_add(1);
         let diagnostic_count =
@@ -384,7 +384,7 @@ impl App {
         overlay
     }
 
-    pub(super) fn expression_context(&self) -> ExpressionContext {
+    pub(crate) fn expression_context(&self) -> ExpressionContext {
         let (line, column) = self.active.editor.cursor_line_column();
         let class = self.active.class.name();
         ExpressionContext::new()
@@ -397,7 +397,7 @@ impl App {
             .with("os", "macos")
     }
 
-    pub(super) fn flush_wal(&self) -> Result<()> {
+    pub(crate) fn flush_wal(&self) -> Result<()> {
         if let Some(wal) = &self.active.wal {
             wal.barrier().context("flush recovery WAL")?;
         }
@@ -412,7 +412,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn resolve_substitute(&self, pattern: &str, replacement: &str, flags: SubstituteFlags, ranges: Vec<Range<usize>>) -> Result<Substitute> {
+    pub(crate) fn resolve_substitute(&self, pattern: &str, replacement: &str, flags: SubstituteFlags, ranges: Vec<Range<usize>>) -> Result<Substitute> {
         let persist_pattern = !pattern.is_empty();
         let needle = self.effective_search_pattern(pattern)?;
         if self.last_substitute.is_none() && has_unescaped_tilde(replacement) {
@@ -422,7 +422,7 @@ impl App {
         Ok(Substitute { needle, replacement, ranges, flags, persist_pattern })
     }
 
-    pub(super) fn resolve_repeated_substitute(
+    pub(crate) fn resolve_repeated_substitute(
         &self,
         use_search_pattern: bool,
         flags: Option<SubstituteFlags>,
@@ -434,7 +434,7 @@ impl App {
         Ok(Substitute { needle, replacement: previous.replacement.clone(), ranges, flags, persist_pattern: use_search_pattern })
     }
 
-    pub(super) fn start_substitution(&mut self, substitute: Substitute) -> Result<()> {
+    pub(crate) fn start_substitution(&mut self, substitute: Substitute) -> Result<()> {
         if self.active_task.is_some() {
             bail!("a TaskCommand is already running");
         }
@@ -451,7 +451,7 @@ impl App {
         self.start_substitution_task(substitute, pattern)
     }
 
-    pub(super) fn begin_substitution_confirmation(&mut self, substitute: Substitute, pattern: VimPattern) -> Result<()> {
+    pub(crate) fn begin_substitution_confirmation(&mut self, substitute: Substitute, pattern: VimPattern) -> Result<()> {
         let text = self.active.editor.contents();
         let replacement = VimReplacement::new(substitute.replacement);
         let candidates = plan_substitution_edits(&text, &pattern, &replacement, &substitute.ranges, substitute.flags.global, || Ok(()))
@@ -467,7 +467,7 @@ impl App {
         self.advance_substitution_confirmation()
     }
 
-    pub(super) fn advance_substitution_confirmation(&mut self) -> Result<()> {
+    pub(crate) fn advance_substitution_confirmation(&mut self) -> Result<()> {
         let Some(confirmation) = self.substitute_confirmation.as_ref() else {
             return Ok(());
         };
@@ -484,7 +484,7 @@ impl App {
         ))
     }
 
-    pub(super) fn handle_substitution_confirmation(&mut self, key: TerminalKey) -> Result<()> {
+    pub(crate) fn handle_substitution_confirmation(&mut self, key: TerminalKey) -> Result<()> {
         let Some(mut confirmation) = self.substitute_confirmation.take() else {
             return Ok(());
         };
@@ -519,7 +519,7 @@ impl App {
         if finish { self.finish_substitution_confirmation() } else { self.advance_substitution_confirmation() }
     }
 
-    pub(super) fn finish_substitution_confirmation(&mut self) -> Result<()> {
+    pub(crate) fn finish_substitution_confirmation(&mut self) -> Result<()> {
         let Some(confirmation) = self.substitute_confirmation.take() else {
             return Ok(());
         };
@@ -534,7 +534,7 @@ impl App {
         self.set_message(message)
     }
 
-    pub(super) fn start_substitution_task(&mut self, substitute: Substitute, pattern: VimPattern) -> Result<()> {
+    pub(crate) fn start_substitution_task(&mut self, substitute: Substitute, pattern: VimPattern) -> Result<()> {
         let text = self.active.editor.contents();
         let base_revision = self.active.editor.revision();
         let replacement = VimReplacement::new(substitute.replacement);
@@ -558,7 +558,7 @@ impl App {
         })
     }
 
-    pub(super) fn poll_task_results(&mut self) -> Result<bool> {
+    pub(crate) fn poll_task_results(&mut self) -> Result<bool> {
         let mut changed = false;
         while let Some(result) = self.tasks.try_result() {
             changed = true;

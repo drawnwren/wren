@@ -24,6 +24,7 @@ ALLOWED_INTERNAL = {
     "wren-remote": {"wren-types", "wren-proto"},
     "wren-engine": {"wren-types", "wren-text", "wren-position", "wren-grammar"},
     "wren-command": {"wren-types", "wren-scheduling"},
+    "wren-host": {"wren-types"},
     "wren-view": {"wren-types", "wren-engine"},
     "wren-term": {"wren-types", "wren-view"},
     "wren-presenter": {"wren-view", "wren-term", "wren-scheduling"},
@@ -47,6 +48,7 @@ ALLOWED_INTERNAL = {
         "wren-proto",
         "wren-session",
         "wren-scheduling",
+        "wren-host",
     },
     "wren-sessiond": {
         "wren-session",

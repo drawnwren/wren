@@ -4111,6 +4111,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wren-host"
+version = "0.1.0"
+dependencies = [
+ "wren-types",
+]
+
+[[package]]
 name = "wren-latency"
 version = "0.1.0"
 dependencies = [
@@ -4362,6 +4369,7 @@ dependencies = [
  "wren-config",
  "wren-engine",
  "wren-grammar",
+ "wren-host",
  "wren-penrose",
  "wren-position",
  "wren-presenter",

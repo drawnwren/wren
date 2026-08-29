@@ -1,12 +1,20 @@
 use super::*;
 
+fn terminal_cell_color(color: TerminalColor, default: RgbColor) -> CellColor {
+    match color {
+        TerminalColor::Default => CellColor::Rgb(default),
+        TerminalColor::Idx(index) => CellColor::Palette(index),
+        TerminalColor::Rgb(red, green, blue) => CellColor::rgb(red, green, blue),
+    }
+}
+
 impl App {
-    pub(super) fn open_terminal(&mut self, program: Option<&str>, arguments: &[Box<str>]) -> Result<()> {
+    pub(crate) fn open_terminal(&mut self, program: Option<&str>, arguments: &[Box<str>]) -> Result<()> {
         let directory = env::current_dir().context("locate terminal working directory")?;
         self.open_terminal_in(program, arguments, &directory)
     }
 
-    pub(super) fn open_terminal_in(&mut self, program: Option<&str>, arguments: &[Box<str>], directory: &Path) -> Result<()> {
+    pub(crate) fn open_terminal_in(&mut self, program: Option<&str>, arguments: &[Box<str>], directory: &Path) -> Result<()> {
         if self.terminal.as_ref().is_some_and(|terminal| terminal.exit_code().is_none()) {
             self.input_focus = InputFocus::Terminal { escape_pending: false };
             self.message.clear();
@@ -21,7 +29,7 @@ impl App {
         self.set_message(format!("terminal: {program}"))
     }
 
-    pub(super) fn handle_terminal_input(&mut self, input: TerminalInput) -> Result<()> {
+    pub(crate) fn handle_terminal_input(&mut self, input: TerminalInput) -> Result<()> {
         match input {
             TerminalInput::Resized(dimensions) => self.resize_terminal_to(dimensions),
             TerminalInput::Paste(text) => send_pty(&mut self.terminal, text.as_bytes())?,
@@ -50,7 +58,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn resize_terminal(&mut self, rows: usize, columns: usize) {
+    pub(crate) fn resize_terminal(&mut self, rows: usize, columns: usize) {
         self.viewport_rows = rows.max(1);
         self.viewport_columns = columns.max(1);
         let terminal_error = self.terminal.as_mut().and_then(|terminal| {
@@ -64,14 +72,14 @@ impl App {
         self.resize_agent_terminal();
     }
 
-    pub(super) fn resize_terminal_to(&mut self, dimensions: TerminalDimensions) {
+    pub(crate) fn resize_terminal_to(&mut self, dimensions: TerminalDimensions) {
         if let Some(cell_height_to_width) = dimensions.cell_height_to_width() {
             self.startup_screen.get_mut().set_cell_height_to_width(cell_height_to_width);
         }
         self.resize_terminal(dimensions.rows, dimensions.columns);
     }
 
-    pub(super) fn take_normal_count(&mut self) -> Option<usize> {
+    pub(crate) fn take_normal_count(&mut self) -> Option<usize> {
         let count = match self.active.editor.pending_parse_state() {
             Some(ParseState::Count(value)) => usize::try_from(value.get()).ok(),
             _ => None,
@@ -82,7 +90,7 @@ impl App {
         count
     }
 
-    pub(super) fn apply_z_count(&mut self) {
+    pub(crate) fn apply_z_count(&mut self) {
         let Some(count) = self.take_normal_count() else {
             return;
         };
@@ -92,7 +100,7 @@ impl App {
         self.dispatch_key(KeyEvent::character('^'));
     }
 
-    pub(super) fn navigate_jump_count(&mut self, backward: bool, count: usize) -> Result<bool> {
+    pub(crate) fn navigate_jump_count(&mut self, backward: bool, count: usize) -> Result<bool> {
         let mut moved = false;
         for _ in 0..count {
             if self.navigate_global_jump(backward)? {
@@ -107,7 +115,7 @@ impl App {
         Ok(moved)
     }
 
-    pub(super) fn navigate_change_count(&mut self, backward: bool, count: usize) -> bool {
+    pub(crate) fn navigate_change_count(&mut self, backward: bool, count: usize) -> bool {
         let mut moved = false;
         for _ in 0..count {
             if !self.active.editor.navigate_change(backward) {
@@ -118,7 +126,7 @@ impl App {
         moved
     }
 
-    pub(super) fn scroll_page(&mut self, direction: isize, full_page: bool, count: Option<usize>) {
+    pub(crate) fn scroll_page(&mut self, direction: isize, full_page: bool, count: Option<usize>) {
         let content_rows = self.viewport_rows.saturating_sub(1).max(1);
         let amount = match (full_page, count) {
             (true, count) => content_rows.saturating_sub(2).max(1).saturating_mul(count.unwrap_or(1)),
@@ -148,7 +156,7 @@ impl App {
         self.message.clear();
     }
 
-    pub(super) fn scroll_view_line(&mut self, direction: isize, count: usize) {
+    pub(crate) fn scroll_view_line(&mut self, direction: isize, count: usize) {
         let content_rows = self.viewport_rows.saturating_sub(1).max(1);
         let text_store = self.active.editor.text();
         let last_line = text_store.line_of_byte(text_store.len_bytes());
@@ -165,7 +173,7 @@ impl App {
         self.message.clear();
     }
 
-    pub(super) fn move_cursor_to_view(&mut self, position: ViewPosition, count: usize) {
+    pub(crate) fn move_cursor_to_view(&mut self, position: ViewPosition, count: usize) {
         let top = self.views.active_window().top_line;
         let content_rows = self.viewport_rows.saturating_sub(1).max(1);
         let text_store = self.active.editor.text();
@@ -179,7 +187,7 @@ impl App {
         self.message.clear();
     }
 
-    pub(super) fn center_cursor_line(&mut self, position: ViewPosition) {
+    pub(crate) fn center_cursor_line(&mut self, position: ViewPosition) {
         let line = self.active.editor.cursor_line_column().0;
         let content_rows = self.viewport_rows.saturating_sub(1).max(1);
         let top = match position {
@@ -191,7 +199,7 @@ impl App {
         self.message.clear();
     }
 
-    pub(super) fn set_cursor_line(&mut self, line: usize) {
+    pub(crate) fn set_cursor_line(&mut self, line: usize) {
         let column = self.active.editor.cursor_line_column().1;
         let start = self.active.editor.text().byte_of_line(line);
         let raw_end = self.active.editor.text().byte_of_line(line + 1);
@@ -202,7 +210,7 @@ impl App {
         self.active.editor.set_cursor(start.saturating_add(relative));
     }
 
-    pub(super) fn search_word_under_cursor(&mut self, backward: bool, count: usize) {
+    pub(crate) fn search_word_under_cursor(&mut self, backward: bool, count: usize) {
         let Some(word) = self.word_under_cursor() else {
             self.message = "no word under cursor".to_owned();
             return;
@@ -231,7 +239,7 @@ impl App {
         }
     }
 
-    pub(super) fn show_file_info(&mut self) {
+    pub(crate) fn show_file_info(&mut self) {
         let text = self.active.editor.text();
         let line_count = text.line_of_byte(text.len_bytes()).saturating_add(1);
         let (line, column) = self.active.editor.cursor_line_column();
@@ -247,7 +255,7 @@ impl App {
         );
     }
 
-    pub(super) fn poll_terminal(&mut self) -> Result<bool> {
+    pub(crate) fn poll_terminal(&mut self) -> Result<bool> {
         let (changed, exit) = poll_pty(&mut self.terminal)?;
         if let Some(code) = exit {
             self.input_focus = InputFocus::Editor;
@@ -256,7 +264,7 @@ impl App {
         Ok(changed)
     }
 
-    pub(super) fn terminal_frame(&self) -> wren_engine::EngineFrame {
+    pub(crate) fn terminal_frame(&self) -> wren_engine::EngineFrame {
         let Some(terminal) = &self.terminal else {
             return wren_engine::EngineFrame::new("terminal unavailable", 0);
         };
@@ -268,7 +276,7 @@ impl App {
         wren_engine::EngineFrame::new(text, cursor_byte)
     }
 
-    pub(super) fn desired_terminal_grid(&self, layout: &mut ViewportLayout) -> DesiredGrid {
+    pub(crate) fn desired_terminal_grid(&self, layout: &mut ViewportLayout) -> DesiredGrid {
         let placeholder = wren_engine::EngineFrame::new("", 0);
         let mut grid = layout.desired_editor_grid(&placeholder, &self.terminal_status(), None);
         let Some(terminal) = &self.terminal else {
@@ -284,7 +292,7 @@ impl App {
         grid
     }
 
-    pub(super) fn terminal_surface_rows(&self, terminal: &PtySession, rows: usize, columns: usize) -> Vec<CellRow> {
+    pub(crate) fn terminal_surface_rows(&self, terminal: &PtySession, rows: usize, columns: usize) -> Vec<CellRow> {
         let surface = terminal.surface();
         let (_, surface_columns) = surface.size();
         let columns = usize::from(surface_columns).min(columns);
@@ -328,7 +336,7 @@ impl App {
             .collect()
     }
 
-    pub(super) fn terminal_status(&self) -> String {
+    pub(crate) fn terminal_status(&self) -> String {
         self.terminal.as_ref().map_or_else(
             || " TERMINAL | unavailable".to_owned(),
             |terminal| {
@@ -338,7 +346,7 @@ impl App {
         )
     }
 
-    pub(super) fn start_make_task(&mut self, program: &str, arguments: &[Box<str>]) -> Result<()> {
+    pub(crate) fn start_make_task(&mut self, program: &str, arguments: &[Box<str>]) -> Result<()> {
         let spec = WorkflowTaskSpec::persisted(program, arguments.to_vec(), inherited_path_environment(), 1024 * 1024);
         self.start_task(Vec::new(), format!("make {program}"), "task ", move |task_id, context| {
             context.checkpoint()?;
@@ -360,7 +368,7 @@ impl App {
         })
     }
 
-    pub(super) fn start_format_task(&mut self, program: &str, arguments: &[Box<str>]) -> Result<()> {
+    pub(crate) fn start_format_task(&mut self, program: &str, arguments: &[Box<str>]) -> Result<()> {
         if self.active.editor.is_read_only() {
             bail!("document is read-only");
         }
@@ -393,14 +401,14 @@ impl App {
         })
     }
 
-    pub(super) fn format_active_language(&mut self) -> Result<()> {
+    pub(crate) fn format_active_language(&mut self) -> Result<()> {
         if self.format_active_sync(true)? {
             self.message = "format complete".to_owned();
         }
         Ok(())
     }
 
-    pub(super) fn format_text_width(&mut self) -> Result<()> {
+    pub(crate) fn format_text_width(&mut self) -> Result<()> {
         let text = self.active.editor.contents();
         let (range, was_visual) = if matches!(self.active.editor.mode(), Mode::Visual | Mode::VisualLine) {
             (self.active.editor.selection_byte_range(), true)
@@ -441,7 +449,7 @@ impl App {
         self.set_message("formatted to textwidth=79".to_owned())
     }
 
-    pub(super) fn format_active_sync(&mut self, explicit: bool) -> Result<bool> {
+    pub(crate) fn format_active_sync(&mut self, explicit: bool) -> Result<bool> {
         if self.active.editor.is_read_only() {
             if explicit {
                 self.message = "document is read-only".to_owned();
@@ -490,7 +498,7 @@ impl App {
         Ok(true)
     }
 
-    pub(super) fn apply_formatter_output(&mut self, replaced_len: usize, formatted: String, cursor: (usize, usize)) -> Result<()> {
+    pub(crate) fn apply_formatter_output(&mut self, replaced_len: usize, formatted: String, cursor: (usize, usize)) -> Result<()> {
         let transaction = Transaction::new(self.active.editor.revision(), vec![Edit::new(0..replaced_len, formatted)])?;
         self.active.editor.apply_transaction(transaction.clone())?;
         self.active.editor.set_cursor_line_column(cursor.0, cursor.1);
@@ -498,7 +506,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn lsp_format_sync(&mut self, explicit: bool) -> Result<bool> {
+    pub(crate) fn lsp_format_sync(&mut self, explicit: bool) -> Result<bool> {
         if self.active_language_server().is_none() {
             if explicit {
                 self.message = format!("no formatter configured for {}", language_bundle(self.active.document.presentation_path()).language_id);
@@ -531,17 +539,17 @@ fn inherited_path_environment() -> BTreeMap<Box<str>, Box<str>> {
     env::var("PATH").map(|path| BTreeMap::from([("PATH".into(), path.into())])).unwrap_or_default()
 }
 
-pub(super) fn poll_pty(terminal: &mut Option<PtySession>) -> Result<(bool, Option<u32>)> {
+pub(crate) fn poll_pty(terminal: &mut Option<PtySession>) -> Result<(bool, Option<u32>)> {
     let Some(terminal) = terminal else { return Ok((false, None)) };
     let changed = terminal.poll()?;
     Ok((changed, changed.then_some(terminal.exit_code()).flatten()))
 }
 
-pub(super) fn send_pty(terminal: &mut Option<PtySession>, bytes: &[u8]) -> Result<()> {
+pub(crate) fn send_pty(terminal: &mut Option<PtySession>, bytes: &[u8]) -> Result<()> {
     terminal.as_mut().map_or(Ok(()), |terminal| terminal.send_input(bytes)).map_err(Into::into)
 }
 
-pub(super) fn send_pty_mouse(terminal: &mut Option<PtySession>, event: &TerminalInput) -> Result<()> {
+pub(crate) fn send_pty_mouse(terminal: &mut Option<PtySession>, event: &TerminalInput) -> Result<()> {
     let Some(terminal) = terminal.as_mut() else {
         return Ok(());
     };

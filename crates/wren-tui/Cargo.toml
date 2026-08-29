@@ -37,8 +37,9 @@ wren-scheduling = { version = "0.1.0", path = "../wren-scheduling" }
 wren-term = { version = "0.1.0", path = "../wren-term" }
 wren-text = { version = "0.1.0", path = "../wren-text" }
 wren-types = { version = "0.1.0", path = "../wren-types" }
-wren-view = { version = "0.1.0", path = "../wren-view" }
-wren-workflow = { version = "0.1.0", path = "../wren-workflow" }
+    wren-view = { version = "0.1.0", path = "../wren-view" }
+    wren-host = { version = "0.1.0", path = "../wren-host" }
+    wren-workflow = { version = "0.1.0", path = "../wren-workflow" }
 
 [dev-dependencies]
 wren-view = { version = "0.1.0", path = "../wren-view", features = ["test-support"] }

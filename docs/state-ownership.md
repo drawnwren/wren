@@ -27,3 +27,5 @@ mutation path here before implementation.
 Undo history is document state; its branch head is durable client state. A
 client can therefore choose a branch without changing another client's cursor.
 Clipboard registers route through client services, never workspace-side OS APIs.
+`DurableClientState` fields are private; `apply` is the only writer, and named
+hooks expose the rest.

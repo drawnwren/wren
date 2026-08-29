@@ -61,21 +61,21 @@ pub struct DurableMacroRecording {
 /// from document text and can be restored before a session reconnects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableClientState {
-    pub client_id: ClientId,
-    pub registers: BTreeMap<char, DurableRegister>,
-    pub search_history: Vec<Box<str>>,
+    client_id: ClientId,
+    registers: BTreeMap<char, DurableRegister>,
+    search_history: Vec<Box<str>>,
     #[serde(default)]
-    pub search_backward: bool,
-    pub command_history: Vec<Box<str>>,
-    pub global_marks: BTreeMap<char, DurableGlobalMark>,
-    pub undo_branch_heads: BTreeMap<DocumentId, Option<SemanticGroupId>>,
-    pub repeat_data: Option<Vec<u8>>,
+    search_backward: bool,
+    command_history: Vec<Box<str>>,
+    global_marks: BTreeMap<char, DurableGlobalMark>,
+    undo_branch_heads: BTreeMap<DocumentId, Option<SemanticGroupId>>,
+    repeat_data: Option<Vec<u8>>,
     #[serde(default)]
-    pub macro_recordings: BTreeMap<char, DurableMacroRecording>,
+    macro_recordings: BTreeMap<char, DurableMacroRecording>,
     #[serde(default)]
-    pub jump_list: Vec<DurableJumpEntry>,
+    jump_list: Vec<DurableJumpEntry>,
     #[serde(default)]
-    pub jump_index: Option<usize>,
+    jump_index: Option<usize>,
 }
 
 impl DurableClientState {
@@ -96,6 +96,57 @@ impl DurableClientState {
         }
     }
 
+    #[must_use]
+    pub fn client_id(&self) -> ClientId {
+        self.client_id
+    }
+
+    #[must_use]
+    pub fn registers(&self) -> &BTreeMap<char, DurableRegister> {
+        &self.registers
+    }
+
+    #[must_use]
+    pub fn search_history(&self) -> &[Box<str>] {
+        &self.search_history
+    }
+
+    #[must_use]
+    pub fn search_backward(&self) -> bool {
+        self.search_backward
+    }
+
+    #[must_use]
+    pub fn command_history(&self) -> &[Box<str>] {
+        &self.command_history
+    }
+
+    #[must_use]
+    pub fn global_marks(&self) -> &BTreeMap<char, DurableGlobalMark> {
+        &self.global_marks
+    }
+
+    #[must_use]
+    pub fn repeat_data(&self) -> Option<&[u8]> {
+        self.repeat_data.as_deref()
+    }
+
+    #[must_use]
+    pub fn jump_list(&self) -> &[DurableJumpEntry] {
+        &self.jump_list
+    }
+
+    #[must_use]
+    pub fn jump_index(&self) -> Option<usize> {
+        self.jump_index
+    }
+
+    #[must_use]
+    pub fn macro_recordings(&self) -> &BTreeMap<char, DurableMacroRecording> {
+        &self.macro_recordings
+    }
+
+    /// The single writer for durable client values.
     pub fn apply(&mut self, delta: &StateDelta) {
         match delta {
             StateDelta::Register { name, text, linewise } => {
@@ -183,7 +234,7 @@ impl ClientViewStateStore {
     }
 
     pub fn save_durable(&self, state: &DurableClientState) -> Result<(), ClientStateError> {
-        self.save(&self.durable_path(state.client_id.get()), state)
+        self.save(&self.durable_path(state.client_id().get()), state)
     }
 
     pub fn load_durable(&self, client_id: ClientId) -> Result<Option<DurableClientState>, ClientStateError> {

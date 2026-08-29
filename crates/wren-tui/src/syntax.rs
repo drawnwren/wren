@@ -66,11 +66,11 @@ const HIGHLIGHT_RULES: &[HighlightRule] = &[
     HighlightRule::new(CatppuccinColor::Text, &[], &["variable"], &[]),
 ];
 
-pub(super) fn provider_decoration(span: HighlightSpan) -> DecorationSpan {
+pub(crate) fn provider_decoration(span: HighlightSpan) -> DecorationSpan {
     DecorationSpan::new(span.range, provider_cell_style(&span.kind), span.priority)
 }
 
-pub(super) fn provider_decorations(spans: impl IntoIterator<Item = HighlightSpan>) -> Vec<DecorationSpan> {
+pub(crate) fn provider_decorations(spans: impl IntoIterator<Item = HighlightSpan>) -> Vec<DecorationSpan> {
     let mut styles = HashMap::<Arc<str>, CellStyle>::new();
     spans
         .into_iter()
@@ -85,14 +85,14 @@ pub(super) fn provider_decorations(spans: impl IntoIterator<Item = HighlightSpan
         .collect()
 }
 
-pub(super) fn provider_cell_style(kind: &str) -> CellStyle {
+pub(crate) fn provider_cell_style(kind: &str) -> CellStyle {
     let rule = HIGHLIGHT_RULES.iter().find(|rule| rule.matches(kind));
     let color = rule.map_or(CatppuccinColor::Text, |rule| rule.color);
     let attributes = rule.map_or(0, |rule| rule.attributes);
     CellStyle { attributes, foreground: Some(CellColor::Theme(color)), background: rule.and_then(|rule| rule.background).map(CellColor::Theme) }
 }
 
-pub(super) fn lsp_popup_markdown(markdown: &str) -> (String, Vec<DecorationSpan>) {
+pub(crate) fn lsp_popup_markdown(markdown: &str) -> (String, Vec<DecorationSpan>) {
     let mut text = String::new();
     let mut code_block = None::<(usize, String)>;
     let mut code_spans = Vec::new();
@@ -126,7 +126,7 @@ fn append_fenced_highlights(text: &str, start: usize, language: &str, output: &m
     }));
 }
 
-pub(super) fn normalized_fence_language(language: &str) -> &str {
+pub(crate) fn normalized_fence_language(language: &str) -> &str {
     match language.trim().to_ascii_lowercase().as_str() {
         "rs" => "rust",
         "js" | "jsx" => "javascript",
@@ -141,7 +141,7 @@ pub(super) fn normalized_fence_language(language: &str) -> &str {
     }
 }
 
-pub(super) fn language_bundle(path: Option<&Path>) -> LanguageBundle {
+pub(crate) fn language_bundle(path: Option<&Path>) -> LanguageBundle {
     let language_id = path.and_then(bundled_language_id).unwrap_or("text");
     let mut identity = [0_u8; 32];
     for (index, byte) in language_id.bytes().enumerate() {
