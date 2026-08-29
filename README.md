@@ -81,12 +81,15 @@ boundaries are exercised by integration and crash-recovery tests.
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings -D unsafe-code
 python3 scripts/layer-check.py
+bash scripts/lizard.sh
 cargo run -p wren-conformance --locked -- --check-determinism
 cargo run -p wren-conformance --locked -- --check-wren
 cargo run -p wren-latency --locked --release -- --iterations 10000 --gate
 cargo run -p wren-startup --locked --release -- --iterations 1000 --gate
 cargo run -p wren-tiling-performance --locked --release -- --iterations 1000 --output target/tiling-performance.json
 cargo run -p wren-system-gates --locked --release -- --iterations 1000 --gate
+cargo run -p wren-corpus --release --bin measure -- --json --skip-generated | tee /tmp/textstore.json
+python3 scripts/check-textstore-performance.py /tmp/textstore.json
 ```
 
 The authoritative design and its performance contracts are in

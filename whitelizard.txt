@@ -1,0 +1,25 @@
+# Existing functions above Lizard's CCN 15 gate. New warnings must be fixed
+# or added here with the same path Lizard prints (relative to the repo root).
+crates/wren-tui/src/app/commands.rs:execute_ex_command
+crates/wren-sessiond/src/main.rs:main
+crates/wren-workflow/src/lib.rs:run_captured
+crates/wren-session/src/workspace.rs:persist_resource
+crates/wren-session/src/local.rs:save_store_to_path
+crates/wren-tui/src/lib.rs:run_editor
+crates/wren-types/src/lib.rs:map_offset_validated
+crates/wren-session/src/local.rs:save_to_path
+crates/wren-session/src/workspace.rs:validate_resource_ops
+crates/wren-tui/src/app/picker.rs:run_grep_picker_search
+crates/wren-session/src/record.rs:recover_latest
+crates/wren-tui/src/app/terminal.rs:format_active_sync
+crates/wren-tui/src/persistence.rs:submit_local_mutations
+harness/latency/src/main.rs:task_metrics
+harness/system-gates/src/main.rs:collect_remote_metrics
+crates/wren-tui/src/app/editor_state.rs:save
+crates/wren-view/src/lib.rs:ensure_cursor_visible
+crates/wren-view/src/lib.rs:reconcile_cached_editor
+crates/wren-tui/src/app/picker.rs:picker_overlay
+crates/wren-tui/src/latency.rs:run_agent_performance_probe
+crates/wren-view/src/lib.rs:byte_at_visual_cell
+harness/latency/src/main.rs:main
+harness/tiling-performance/src/main.rs:main
