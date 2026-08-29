@@ -1,13 +1,13 @@
 use super::*;
 
 impl App {
-    pub(super) fn start_ace_jump(&mut self) -> Result<()> {
+    pub(crate) fn start_ace_jump(&mut self) -> Result<()> {
         self.ace_jump = Some(AceJumpState::AwaitTarget);
         self.message = "jump to character: ".to_owned();
         Ok(())
     }
 
-    pub(super) fn handle_ace_jump_key(&mut self, key: TerminalKey) -> Result<()> {
+    pub(crate) fn handle_ace_jump_key(&mut self, key: TerminalKey) -> Result<()> {
         let Some(state) = self.ace_jump.take() else {
             return Ok(());
         };
@@ -44,7 +44,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn populate_ace_jump(&mut self, target: char) {
+    pub(crate) fn populate_ace_jump(&mut self, target: char) {
         let text = self.active.editor.contents();
         let top_line = self.views.active_window().top_line;
         let visible_lines = self.viewport_rows.saturating_sub(1).max(1);
@@ -71,7 +71,7 @@ impl App {
         self.ace_jump = Some(AceJumpState::AwaitLabel { target, prefix: String::new(), targets });
     }
 
-    pub(super) fn finish_ace_jump(&mut self, byte: usize) {
+    pub(crate) fn finish_ace_jump(&mut self, byte: usize) {
         let origin = self.current_jump_location();
         self.active.editor.set_cursor(byte);
         if let (Some(origin), Some(target)) = (origin, self.current_jump_location()) {
@@ -81,7 +81,7 @@ impl App {
         self.message.clear();
     }
 
-    pub(super) fn ace_jump_overlay(&self) -> Option<AceJumpOverlay> {
+    pub(crate) fn ace_jump_overlay(&self) -> Option<AceJumpOverlay> {
         let AceJumpState::AwaitLabel { prefix, targets, .. } = self.ace_jump.as_ref()? else {
             return None;
         };
@@ -93,7 +93,7 @@ impl App {
         })
     }
 
-    pub(super) fn show_which_key(&mut self, prefix: &str) {
+    pub(crate) fn show_which_key(&mut self, prefix: &str) {
         let mut entries = BTreeMap::<String, String>::new();
         if let Some(binding) = self.keymap.leader.get(prefix).filter(|binding| self.binding_enabled(binding)) {
             entries.insert("(wait)".to_owned(), binding.description.to_string());
@@ -129,7 +129,7 @@ impl App {
         self.show_key_hints(title, entries);
     }
 
-    pub(super) fn show_normal_prefix_hints(&mut self, prefix: char) {
+    pub(crate) fn show_normal_prefix_hints(&mut self, prefix: char) {
         let language = language_bundle(self.active.document.presentation_path()).language_id;
         let navigation = self
             .lsps
@@ -152,7 +152,7 @@ impl App {
         self.popup_deadline = None;
     }
 
-    pub(super) fn poll_mapping_timeout(&mut self) -> Result<bool> {
+    pub(crate) fn poll_mapping_timeout(&mut self) -> Result<bool> {
         if self.leader_deadline.is_none_or(|deadline| Instant::now() < deadline) {
             return Ok(false);
         }
@@ -170,21 +170,21 @@ impl App {
         Ok(true)
     }
 
-    pub(super) fn show_info(&mut self, information: impl std::fmt::Display) {
+    pub(crate) fn show_info(&mut self, information: impl std::fmt::Display) {
         self.show_message(Severity::Info, information);
     }
 
-    pub(super) fn show_error(&mut self, error: impl std::fmt::Display) {
+    pub(crate) fn show_error(&mut self, error: impl std::fmt::Display) {
         self.show_message(Severity::Error, error);
     }
 
-    pub(super) fn set_message(&mut self, message: impl Into<String>) -> Result<()> {
+    pub(crate) fn set_message(&mut self, message: impl Into<String>) -> Result<()> {
         self.message = message.into();
         self.sync_message_deadline();
         Ok(())
     }
 
-    pub(super) fn show_message(&mut self, severity: Severity, message: impl std::fmt::Display) {
+    pub(crate) fn show_message(&mut self, severity: Severity, message: impl std::fmt::Display) {
         let message = message.to_string();
         self.record_debug_output(severity, &message);
         self.message = message.clone();
@@ -195,7 +195,7 @@ impl App {
         }
     }
 
-    pub(super) fn capture_debug_output(&mut self) {
+    pub(crate) fn capture_debug_output(&mut self) {
         self.sync_message_deadline();
         if self.message.is_empty() {
             return;
@@ -215,7 +215,7 @@ impl App {
         self.message_deadline = Some((Instant::now() + STATUS_MESSAGE_PERIOD, self.message.clone().into_boxed_str()));
     }
 
-    pub(super) fn poll_message_timeout(&mut self) -> bool {
+    pub(crate) fn poll_message_timeout(&mut self) -> bool {
         self.sync_message_deadline();
         if self.message_deadline.as_ref().is_none_or(|(deadline, _)| Instant::now() < *deadline) {
             return false;
@@ -225,7 +225,7 @@ impl App {
         true
     }
 
-    pub(super) fn record_debug_output(&mut self, severity: Severity, text: &str) {
+    pub(crate) fn record_debug_output(&mut self, severity: Severity, text: &str) {
         const MAX_ENTRIES: usize = 512;
         if text.trim().is_empty() || self.debug_messages.last().is_some_and(|(_, previous)| previous.as_ref() == text) {
             return;
@@ -237,7 +237,7 @@ impl App {
         }
     }
 
-    pub(super) fn show_debug_output(&mut self) -> Result<()> {
+    pub(crate) fn show_debug_output(&mut self) -> Result<()> {
         self.capture_debug_output();
         let text = if self.debug_messages.is_empty() {
             "No debug output has been recorded.".to_owned()
@@ -258,7 +258,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn open_messages_buffer(&mut self, text: String) -> Result<()> {
+    pub(crate) fn open_messages_buffer(&mut self, text: String) -> Result<()> {
         let document_id = DocumentId::new(
             stable_hash(b"wren:virtual-buffer\0".iter().copied().chain(MESSAGES_BUFFER_NAME.bytes()).chain(std::iter::once(0)).chain(text.bytes())).max(2),
         );
@@ -276,7 +276,7 @@ impl App {
             }
         };
         apply_client_state(&mut messages, &self.client_state)?;
-        if let Some(pattern) = self.client_state.search_history.last() {
+        if let Some(pattern) = self.client_state.search_history().last() {
             messages.editor.set_search(pattern.clone(), self.last_search_direction)?;
         }
         self.mutations.register(document_id, messages.editor.contents(), true)?;
@@ -300,7 +300,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn poll_popup_timeout(&mut self) -> bool {
+    pub(crate) fn poll_popup_timeout(&mut self) -> bool {
         if self.popup_deadline.is_none_or(|deadline| Instant::now() < deadline) {
             return false;
         }
@@ -308,7 +308,7 @@ impl App {
         self.popup.take().is_some()
     }
 
-    pub(super) fn dispatch_key(&mut self, key: KeyEvent) {
+    pub(crate) fn dispatch_key(&mut self, key: KeyEvent) {
         if self.dispatch_realtime_key(key) {
             return;
         }
@@ -359,7 +359,7 @@ impl App {
         true
     }
 
-    pub(super) fn engine_error(&mut self, error: EngineError) {
+    pub(crate) fn engine_error(&mut self, error: EngineError) {
         match error {
             EngineError::InvalidGrammar { sequence, reason } => {
                 self.active.editor.cancel_pending();
@@ -369,11 +369,11 @@ impl App {
         }
     }
 
-    pub(super) fn after_transaction(&mut self, transactions: impl IntoIterator<Item = Transaction>) {
+    pub(crate) fn after_transaction(&mut self, transactions: impl IntoIterator<Item = Transaction>) {
         self.after_effect(transactions.into_iter().collect(), Vec::new());
     }
 
-    pub(super) fn after_effect(&mut self, transactions: TransactionBatch, state_deltas: Vec<StateDelta>) {
+    pub(crate) fn after_effect(&mut self, transactions: TransactionBatch, state_deltas: Vec<StateDelta>) {
         if transactions.is_empty() && state_deltas.is_empty() {
             return;
         }
@@ -438,7 +438,7 @@ impl App {
     }
 }
 
-pub(super) fn normal_prefix_hint_entries(prefix: char, navigation: Option<LspNavigationCapabilities>) -> BTreeMap<String, String> {
+pub(crate) fn normal_prefix_hint_entries(prefix: char, navigation: Option<LspNavigationCapabilities>) -> BTreeMap<String, String> {
     PREFIX_BINDINGS
         .iter()
         .filter(|binding| binding.prefix == prefix)

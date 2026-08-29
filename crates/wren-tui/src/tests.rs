@@ -1695,9 +1695,11 @@ fn gd_queues_behind_in_progress_startup_instead_of_starting_a_second_server() {
 #[test]
 fn automatic_lsp_failures_are_logged_without_error_popups() {
     let mut app = App::open(None, None).expect("app");
-    app_lsp_actions::semantic_lsp_completion(app.active.buffer_id, app.active.editor.revision(), Err("compile_commands.json is incomplete".to_owned()))(
-        &mut app,
-    );
+    crate::features::lsp::actions::semantic_lsp_completion(
+        app.active.buffer_id,
+        app.active.editor.revision(),
+        Err("compile_commands.json is incomplete".to_owned()),
+    )(&mut app);
     assert!(app.popup.is_none());
     assert!(app.message.contains("semanticTokens/full unavailable"));
 
@@ -2377,7 +2379,7 @@ fn search_direction_is_shared_across_buffers_and_star_uses_word_boundaries() {
     let mut app = App::open(Some(&first), None).expect("app");
     app.active.editor.set_cursor(app.active.editor.text().len_bytes());
     app.execute_prompt(Prompt { kind: PromptKind::Search(SearchDirection::Backward), buffer: "hit".to_owned(), history_index: None }).expect("backward search");
-    assert!(app.client_state.search_backward);
+    assert!(app.client_state.search_backward());
     app.open_buffer(&second).expect("open second");
     assert_eq!(app.active.editor.last_search(), Some(("hit", SearchDirection::Backward)));
     app.test_key(terminal_character('n'));
@@ -2523,7 +2525,7 @@ fn bundled_language_servers_start_before_project_trust_with_a_sanitized_environm
         "project trust must not defer a bundled language server that starts when its buffer opens"
     );
 
-    let environment = app_lsp_actions::sanitized_lsp_environment([
+    let environment = crate::features::lsp::actions::sanitized_lsp_environment([
         ("PATH".to_owned(), "/bin".to_owned()),
         ("LANG".to_owned(), "C".to_owned()),
         ("SECRET_TOKEN".to_owned(), "secret".to_owned()),
@@ -2882,8 +2884,8 @@ fn lsp_navigation_mouse_scroll_and_cross_buffer_jumplist_round_trip() {
     let origin = app.active.editor.primary_cursor();
     let target = QuickfixEntry::new(second.clone(), 1, 4, "definition").utf16();
     app.navigate_to_entry(&target).expect("go to definition");
-    assert_eq!(app.client_state.jump_list.len(), 2);
-    assert_eq!(app.client_state.jump_index, Some(1));
+    assert_eq!(app.client_state.jump_list().len(), 2);
+    assert_eq!(app.client_state.jump_index(), Some(1));
     assert!(app.active.document.presentation_path().is_some_and(|path| same_path(path, &second)));
     assert_eq!(app.active.editor.primary_cursor(), 3);
     assert!(app.navigate_jump_count(true, 1).expect("Ctrl-O"));
@@ -2940,7 +2942,7 @@ fn macro_raw_keys_and_introspection_ir_are_durable_client_state() {
     ] {
         app.dispatch_key(key);
     }
-    let recording = app.client_state.macro_recordings.get(&'a').expect("durable macro");
+    let recording = app.client_state.macro_recordings().get(&'a').expect("durable macro");
     let keys: Vec<KeyEvent> = serde_json::from_slice(&recording.raw_keys).expect("raw macro keys");
     let ir: Vec<String> = serde_json::from_slice(&recording.lowered_ir).expect("macro introspection IR");
     assert_eq!(keys.len(), 3);
@@ -3357,4 +3359,14 @@ fn wait_for_task(app: &mut App) {
         assert!(std::time::Instant::now() < deadline, "task timed out");
         thread::yield_now();
     }
+}
+
+#[test]
+fn feature_entrypoints_are_discovered_instead_of_a_shared_inventory() {
+    let names: Vec<_> = crate::features::discovered_commands().into_iter().map(|command| command.decl.name).collect();
+    assert!(names.contains(&"picker.files"));
+    assert!(names.contains(&"git.stage_hunk"));
+    assert!(names.contains(&"ai.chat"));
+    assert_eq!(names.len(), names.iter().copied().collect::<BTreeSet<_>>().len());
+    wren_host::validate_inventory(&crate::features::discovered_entrypoints()).expect("unique features");
 }

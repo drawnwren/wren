@@ -5,7 +5,7 @@ impl App {
     /// Tree-sitter baseline; larger buffers use the parser-free keyword pass
     /// and immediately queue exact provider refinement. LSP semantic tokens
     /// remain fully asynchronous in both cases.
-    pub(super) fn prime_active_syntax(&mut self) {
+    pub(crate) fn prime_active_syntax(&mut self) {
         const SYNCHRONOUS_TREE_SITTER_LIMIT_BYTES: usize = 512 * 1024;
         let revision = self.active.editor.revision();
         if self.decorations.get(&self.active.buffer_id).is_some_and(|state| state.revision == revision) {
@@ -32,7 +32,7 @@ impl App {
     /// lines for the asynchronous provider. Existing colors remain stable for
     /// the next frame, while Tree-sitter parse/query work stays out of the
     /// realtime input path.
-    pub(super) fn refresh_changed_syntax(&mut self, transactions: &[Transaction]) {
+    pub(crate) fn refresh_changed_syntax(&mut self, transactions: &[Transaction]) {
         if transactions.iter().all(Transaction::is_empty) {
             return;
         }
@@ -81,7 +81,7 @@ impl App {
     /// viewport and the prefetched document end. This fills only the retained
     /// visible-slice cache; document text, provider authority, and revisions
     /// remain unchanged.
-    pub(super) fn prepare_realtime_decoration_updates(&self) {
+    pub(crate) fn prepare_realtime_decoration_updates(&self) {
         if self.realtime_decorations_prepared.get()
             || self.active.editor.mode() != Mode::Normal
             || self.views.window_count() != 1
@@ -129,12 +129,12 @@ impl App {
         }
     }
 
-    pub(super) fn schedule_provider_refreshes(&mut self, viewport_height: usize) {
+    pub(crate) fn schedule_provider_refreshes(&mut self, viewport_height: usize) {
         self.sync_viewports_to_cursors(viewport_height);
         self.schedule_provider_refreshes_for_current_viewports(viewport_height);
     }
 
-    pub(super) fn sync_viewports_to_cursors(&mut self, viewport_height: usize) {
+    pub(crate) fn sync_viewports_to_cursors(&mut self, viewport_height: usize) {
         let viewport_height = viewport_height.max(1);
         if self.views.window_count() == 1 {
             let window = self.views.active_window();
@@ -169,7 +169,7 @@ impl App {
         }
     }
 
-    pub(super) fn schedule_provider_refreshes_for_current_viewports(&mut self, viewport_height: usize) {
+    pub(crate) fn schedule_provider_refreshes_for_current_viewports(&mut self, viewport_height: usize) {
         let viewport_height = viewport_height.max(1);
         if self.views.window_count() == 1 {
             let window = self.views.active_window();
@@ -249,7 +249,7 @@ impl App {
         }
     }
 
-    pub(super) fn poll_provider_results(&mut self) -> bool {
+    pub(crate) fn poll_provider_results(&mut self) -> bool {
         let mut changed = false;
         while let Some(result) = self.provider.try_result() {
             match result {
@@ -293,7 +293,7 @@ impl App {
         changed
     }
 
-    pub(super) fn poll_git_hunk_results(&mut self) -> bool {
+    pub(crate) fn poll_git_hunk_results(&mut self) -> bool {
         self.flush_due_git_hunk_refreshes();
         let mut changed = false;
         while let Some(result) = self.git_worker.try_result() {
@@ -313,7 +313,7 @@ impl App {
         changed
     }
 
-    pub(super) fn schedule_git_hunk_refresh(&mut self, request: GitHunkRequest) {
+    pub(crate) fn schedule_git_hunk_refresh(&mut self, request: GitHunkRequest) {
         let due = Instant::now() + GIT_HUNK_IDLE_PERIOD;
         if let Some(pending) = self.pending_git_refreshes.iter_mut().find(|pending| pending.request.buffer_id == request.buffer_id) {
             *pending = PendingGitHunkRefresh { due, request };
@@ -335,7 +335,7 @@ impl App {
         }
     }
 
-    pub(super) fn request_completion(&mut self) {
+    pub(crate) fn request_completion(&mut self) {
         let (replace, local_candidates) = self.local_completion_candidates();
         self.lsp_completion = self.request_lsp_completion().ok().flatten();
         if !local_candidates.is_empty() {
@@ -365,7 +365,7 @@ impl App {
         }
     }
 
-    pub(super) fn local_completion_candidates(&self) -> (Range<usize>, Vec<CompletionCandidate>) {
+    pub(crate) fn local_completion_candidates(&self) -> (Range<usize>, Vec<CompletionCandidate>) {
         let text = self.active.editor.contents();
         let cursor = self.active.editor.primary_cursor().min(text.len());
         let word_start = identifier_prefix_start(&text, cursor);
@@ -374,7 +374,7 @@ impl App {
         (word_start..cursor, candidates)
     }
 
-    pub(super) fn path_completion_candidates(&self, text: &str, cursor: usize) -> Vec<CompletionCandidate> {
+    pub(crate) fn path_completion_candidates(&self, text: &str, cursor: usize) -> Vec<CompletionCandidate> {
         let token_start = text[..cursor]
             .char_indices()
             .rev()
@@ -420,7 +420,7 @@ impl App {
             .collect()
     }
 
-    pub(super) fn vsnip_completion_candidates(&self, prefix: &str, replace: Range<usize>) -> Vec<CompletionCandidate> {
+    pub(crate) fn vsnip_completion_candidates(&self, prefix: &str, replace: Range<usize>) -> Vec<CompletionCandidate> {
         let language = language_bundle(self.active.document.presentation_path()).language_id;
         let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
             return Vec::new();
@@ -472,7 +472,7 @@ impl App {
         candidates
     }
 
-    pub(super) fn completion_overlay(&self) -> Option<CompletionOverlay> {
+    pub(crate) fn completion_overlay(&self) -> Option<CompletionOverlay> {
         let session = self.completion.as_ref()?;
         if session.candidates.is_empty() {
             return None;
@@ -491,7 +491,7 @@ impl App {
         })
     }
 
-    pub(super) fn move_completion(&mut self, direction: isize) {
+    pub(crate) fn move_completion(&mut self, direction: isize) {
         let Some(session) = &self.completion else {
             return;
         };
@@ -505,7 +505,7 @@ impl App {
         self.update_completion_message();
     }
 
-    pub(super) fn update_completion_message(&mut self) {
+    pub(crate) fn update_completion_message(&mut self) {
         self.message = self.completion.as_ref().map_or_else(
             || "no completion".to_owned(),
             |session| {
@@ -525,7 +525,7 @@ impl App {
         );
     }
 
-    pub(super) fn accept_completion(&mut self) -> Result<()> {
+    pub(crate) fn accept_completion(&mut self) -> Result<()> {
         let Some(session) = self.completion.take() else {
             return Ok(());
         };
@@ -549,7 +549,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn move_snippet_stop(&mut self, direction: isize) {
+    pub(crate) fn move_snippet_stop(&mut self, direction: isize) {
         if self.snippet_stops.is_empty() {
             return;
         }

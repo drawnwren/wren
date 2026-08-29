@@ -7,6 +7,11 @@ links do not depend on where the source document was originally delivered.
 
 Implemented milestones:
 
+- Agent-friendly host: product features live under `crates/wren-tui/src/features/`
+  with reserved `entrypoint.rs` files discovered at build time; `wren-host`
+  never imports application code; durable client state has one writer;
+  forbidden edges fail in `scripts/architecture-check.py` and
+  `scripts/layer-check.py`.
 - Phase 0 contracts: layered deterministic core, semantic mutation and resume
   types, durability frontiers, state ownership, conformance oracle, text-store
   bake-off, rendering/latency harnesses, and file-semantics policy.

@@ -1,28 +1,28 @@
 use super::*;
 
-pub(super) fn apply_client_state(buffer: &mut BufferState, state: &DurableClientState) -> Result<()> {
+pub(crate) fn apply_client_state(buffer: &mut BufferState, state: &DurableClientState) -> Result<()> {
     let document_len = buffer.editor.frame().text.len();
     let editor_state = buffer.editor.state_mut();
-    state.registers.iter().for_each(|(name, register)| editor_state.set_register(*name, register.text.clone(), register.linewise));
+    state.registers().iter().for_each(|(name, register)| editor_state.set_register(*name, register.text.clone(), register.linewise));
     state
-        .global_marks
+        .global_marks()
         .iter()
         .filter(|(_, mark)| mark.document_id == buffer.document_id)
         .for_each(|(name, mark)| editor_state.set_mark(*name, mark.anchor.byte, document_len));
-    if let Some(repeat) = &state.repeat_data {
+    if let Some(repeat) = state.repeat_data() {
         editor_state.set_repeat_data(repeat)?;
     }
-    for (name, recording) in &state.macro_recordings {
+    for (name, recording) in state.macro_recordings() {
         let keys: Vec<KeyEvent> = serde_json::from_slice(&recording.raw_keys).with_context(|| format!("restore macro {name}"))?;
         editor_state.set_macro(*name, keys);
     }
-    if let Some(pattern) = state.search_history.last() {
-        buffer.editor.set_search(pattern.clone(), if state.search_backward { SearchDirection::Backward } else { SearchDirection::Forward })?;
+    if let Some(pattern) = state.search_history().last() {
+        buffer.editor.set_search(pattern.clone(), if state.search_backward() { SearchDirection::Backward } else { SearchDirection::Forward })?;
     }
     Ok(())
 }
 
-pub(super) fn sync_client_state(active: &mut BufferState, inactive: &mut [BufferState], state: &DurableClientState) -> Result<()> {
+pub(crate) fn sync_client_state(active: &mut BufferState, inactive: &mut [BufferState], state: &DurableClientState) -> Result<()> {
     apply_client_state(active, state)?;
     for buffer in inactive {
         apply_client_state(buffer, state)?;
@@ -32,7 +32,7 @@ pub(super) fn sync_client_state(active: &mut BufferState, inactive: &mut [Buffer
 
 type PersistenceReply = mpsc::Sender<Result<(), String>>;
 
-pub(super) enum WorkerControl {
+pub(crate) enum WorkerControl {
     Barrier(PersistenceReply),
     Stop(PersistenceReply),
 }
@@ -48,11 +48,11 @@ impl WorkerControl {
     }
 }
 
-pub(super) trait PersistenceMessage {
+pub(crate) trait PersistenceMessage {
     fn control(control: WorkerControl) -> Self;
 }
 
-pub(super) struct PersistenceWorker<M: PersistenceMessage> {
+pub(crate) struct PersistenceWorker<M: PersistenceMessage> {
     sender: mpsc::SyncSender<M>,
     join: Option<JoinHandle<()>>,
     #[cfg(test)]
@@ -88,7 +88,7 @@ impl<M: PersistenceMessage + Send + 'static> PersistenceWorker<M> {
         response.recv().map_err(|_| anyhow!("persistence worker did not acknowledge"))?.map_err(anyhow::Error::msg)
     }
 
-    pub(super) fn barrier(&self) -> Result<()> {
+    pub(crate) fn barrier(&self) -> Result<()> {
         self.request(|reply| M::control(WorkerControl::Barrier(reply)))
     }
 }
@@ -102,7 +102,7 @@ impl<M: PersistenceMessage> Drop for PersistenceWorker<M> {
     }
 }
 
-pub(super) enum LatestWrite<T> {
+pub(crate) enum LatestWrite<T> {
     Write(T),
     Clear(PersistenceReply),
     Control(WorkerControl),
@@ -115,10 +115,10 @@ impl<T> PersistenceMessage for LatestWrite<T> {
 }
 
 type ClientStateMessage = LatestWrite<Box<DurableClientState>>;
-pub(super) type ClientStateWorker = PersistenceWorker<ClientStateMessage>;
+pub(crate) type ClientStateWorker = PersistenceWorker<ClientStateMessage>;
 
 impl PersistenceWorker<ClientStateMessage> {
-    pub(super) fn open(client_id: ClientId) -> Result<(Self, DurableClientState)> {
+    pub(crate) fn open(client_id: ClientId) -> Result<(Self, DurableClientState)> {
         #[cfg(test)]
         let temporary = tempfile::tempdir().context("create test client state")?;
         #[cfg(test)]
@@ -139,11 +139,11 @@ impl PersistenceWorker<ClientStateMessage> {
         Ok((worker, state))
     }
 
-    pub(super) fn try_save(&self, state: DurableClientState) {
+    pub(crate) fn try_save(&self, state: DurableClientState) {
         let _ = self.sender.try_send(LatestWrite::Write(Box::new(state)));
     }
 
-    pub(super) fn flush_state(&self, state: DurableClientState) -> Result<()> {
+    pub(crate) fn flush_state(&self, state: DurableClientState) -> Result<()> {
         self.sender.send(LatestWrite::Write(Box::new(state))).map_err(|_| anyhow!("client state writer stopped"))?;
         self.barrier()
     }
@@ -186,7 +186,7 @@ fn latest_write_loop<T>(
 }
 
 #[cfg(not(test))]
-pub(super) fn client_state_directory() -> Result<PathBuf> {
+pub(crate) fn client_state_directory() -> Result<PathBuf> {
     if let Some(directory) = env::var_os("XDG_STATE_HOME") {
         return Ok(PathBuf::from(directory).join("wren"));
     }
@@ -197,12 +197,12 @@ pub(super) fn client_state_directory() -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-pub(super) fn load_recent_files() -> Vec<PathBuf> {
+pub(crate) fn load_recent_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
 #[cfg(not(test))]
-pub(super) fn load_recent_files() -> Vec<PathBuf> {
+pub(crate) fn load_recent_files() -> Vec<PathBuf> {
     let Ok(path) = client_state_directory().map(|directory| directory.join("oldfiles")) else {
         return Vec::new();
     };
@@ -221,12 +221,12 @@ pub(super) fn load_recent_files() -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-pub(super) fn save_recent_files(_paths: &[PathBuf]) -> Result<()> {
+pub(crate) fn save_recent_files(_paths: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
 #[cfg(not(test))]
-pub(super) fn save_recent_files(paths: &[PathBuf]) -> Result<()> {
+pub(crate) fn save_recent_files(paths: &[PathBuf]) -> Result<()> {
     let path = client_state_directory()?.join("oldfiles");
     let mut contents = Vec::new();
     for path in paths.iter().take(100) {
@@ -238,25 +238,25 @@ pub(super) fn save_recent_files(paths: &[PathBuf]) -> Result<()> {
 
 #[cfg_attr(test, allow(dead_code))]
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct UndoStateFile {
+pub(crate) struct UndoStateFile {
     base_hash: [u8; 32],
     state: DurableUndoState,
 }
 
 #[cfg(not(test))]
-pub(super) fn undo_state_path(document: &Path) -> Result<PathBuf> {
+pub(crate) fn undo_state_path(document: &Path) -> Result<PathBuf> {
     let canonical = std::fs::canonicalize(document).unwrap_or_else(|_| document.to_path_buf());
     let hash = stable_hash(canonical.to_string_lossy().bytes());
     Ok(client_state_directory()?.join("undo").join(format!("{hash:016x}.json")))
 }
 
 #[cfg(test)]
-pub(super) fn load_undo_state(_document: &Path, _base_hash: [u8; 32]) -> Result<Option<DurableUndoState>> {
+pub(crate) fn load_undo_state(_document: &Path, _base_hash: [u8; 32]) -> Result<Option<DurableUndoState>> {
     Ok(None)
 }
 
 #[cfg(not(test))]
-pub(super) fn load_undo_state(document: &Path, base_hash: [u8; 32]) -> Result<Option<DurableUndoState>> {
+pub(crate) fn load_undo_state(document: &Path, base_hash: [u8; 32]) -> Result<Option<DurableUndoState>> {
     let path = undo_state_path(document)?;
     let contents = match std::fs::read(&path) {
         Ok(contents) => contents,
@@ -268,12 +268,12 @@ pub(super) fn load_undo_state(document: &Path, base_hash: [u8; 32]) -> Result<Op
 }
 
 #[cfg(test)]
-pub(super) fn save_undo_state(_buffer: &mut BufferState) -> Result<()> {
+pub(crate) fn save_undo_state(_buffer: &mut BufferState) -> Result<()> {
     Ok(())
 }
 
 #[cfg(not(test))]
-pub(super) fn save_undo_state(buffer: &mut BufferState) -> Result<()> {
+pub(crate) fn save_undo_state(buffer: &mut BufferState) -> Result<()> {
     let Some(document) = buffer.document.presentation_path() else {
         return Ok(());
     };
@@ -305,7 +305,7 @@ fn replace_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     std::fs::File::open(directory).and_then(|directory| directory.sync_all()).with_context(|| format!("sync {}", directory.display()))
 }
 
-pub(super) enum MutationMessage {
+pub(crate) enum MutationMessage {
     Register { document_id: DocumentId, text: String, replace_stale: bool, reply: mpsc::Sender<Result<(), String>> },
     Append { document_id: DocumentId, transactions: TransactionBatch, state_deltas: Vec<StateDelta> },
     Control(WorkerControl),
@@ -324,10 +324,10 @@ const DURABILITY_QUEUE_CAPACITY: usize = 4_096;
 // Stop still cut the batch immediately for save/suspend/exit frontiers.
 const DURABILITY_GROUP_COMMIT_QUIET_PERIOD: Duration = Duration::from_millis(50);
 
-pub(super) type MutationWorker = PersistenceWorker<MutationMessage>;
+pub(crate) type MutationWorker = PersistenceWorker<MutationMessage>;
 
 impl PersistenceWorker<MutationMessage> {
-    pub(super) fn start(_workspace: &Path) -> Result<Self> {
+    pub(crate) fn start(_workspace: &Path) -> Result<Self> {
         #[cfg(test)]
         let temporary = tempfile::tempdir().context("create test session state")?;
         #[cfg(test)]
@@ -353,13 +353,13 @@ impl PersistenceWorker<MutationMessage> {
         )
     }
 
-    pub(super) fn register(&self, document_id: DocumentId, text: String, replace_stale: bool) -> Result<()> {
+    pub(crate) fn register(&self, document_id: DocumentId, text: String, replace_stale: bool) -> Result<()> {
         let (reply, response) = mpsc::channel();
         self.sender.send(MutationMessage::Register { document_id, text, replace_stale, reply }).map_err(|_| anyhow!("in-process session stopped"))?;
         response.recv().map_err(|_| anyhow!("in-process session did not register document"))?.map_err(anyhow::Error::msg)
     }
 
-    pub(super) fn append(&self, document_id: DocumentId, transactions: TransactionBatch, state_deltas: Vec<StateDelta>) -> Result<()> {
+    pub(crate) fn append(&self, document_id: DocumentId, transactions: TransactionBatch, state_deltas: Vec<StateDelta>) -> Result<()> {
         if transactions.is_empty() && state_deltas.is_empty() {
             return Ok(());
         }
@@ -367,7 +367,7 @@ impl PersistenceWorker<MutationMessage> {
     }
 }
 
-pub(super) fn mutation_loop(mut authority: SessionAuthority, outbox: MutationOutbox, receiver: mpsc::Receiver<MutationMessage>) {
+pub(crate) fn mutation_loop(mut authority: SessionAuthority, outbox: MutationOutbox, receiver: mpsc::Receiver<MutationMessage>) {
     let client_id = ClientId::new(1);
     let mut error = replay_outstanding_mutations(&mut authority, &outbox).err().map(|current| current.to_string());
     let mut next_sequence = authority.highest_client_sequence(client_id).get().saturating_add(1);
@@ -488,7 +488,7 @@ fn persistence_status(error: &Option<String>) -> Result<(), String> {
     error.clone().map_or(Ok(()), Err)
 }
 
-pub(super) fn replay_outstanding_mutations(authority: &mut SessionAuthority, outbox: &MutationOutbox) -> Result<()> {
+pub(crate) fn replay_outstanding_mutations(authority: &mut SessionAuthority, outbox: &MutationOutbox) -> Result<()> {
     for mutation in outbox.outstanding()? {
         match authority.submit(mutation)? {
             Ok(durable) => {
@@ -566,12 +566,12 @@ fn submit_local_mutations(
     Ok(())
 }
 
-pub(super) struct WalWorker {
+pub(crate) struct WalWorker {
     worker: PersistenceWorker<LatestWrite<PendingWalFrame>>,
 }
 
 impl WalWorker {
-    pub(super) fn start(wal: LocalWal) -> Result<Self> {
+    pub(crate) fn start(wal: LocalWal) -> Result<Self> {
         let durable = wal.clone();
         let worker = PersistenceWorker::spawn(
             "wren-wal",
@@ -590,15 +590,15 @@ impl WalWorker {
         Ok(Self { worker })
     }
 
-    pub(super) fn append_frame(&self, base_hash: [u8; 32], revision: u64, text: FrameText, cursor: usize) {
+    pub(crate) fn append_frame(&self, base_hash: [u8; 32], revision: u64, text: FrameText, cursor: usize) {
         let _ = self.worker.sender.send(LatestWrite::Write((base_hash, revision, text, cursor)));
     }
 
-    pub(super) fn barrier(&self) -> Result<()> {
+    pub(crate) fn barrier(&self) -> Result<()> {
         self.worker.barrier()
     }
 
-    pub(super) fn clear(&self) -> Result<()> {
+    pub(crate) fn clear(&self) -> Result<()> {
         self.worker.request(LatestWrite::Clear)
     }
 }

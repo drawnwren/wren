@@ -1,7 +1,6 @@
-use super::*;
-
+use crate::*;
 impl App {
-    pub(super) fn configured_language_server(&self) -> Option<LanguageServerInvocation> {
+    pub(crate) fn configured_language_server(&self) -> Option<LanguageServerInvocation> {
         #[cfg(feature = "benchmarking")]
         if let Some(server) = &self.benchmark_lsp_server {
             return Some(server.clone());
@@ -9,15 +8,15 @@ impl App {
         language_server_invocation(self.active.document.presentation_path())
     }
 
-    pub(super) fn active_language_server(&self) -> Option<LanguageServerInvocation> {
+    pub(crate) fn active_language_server(&self) -> Option<LanguageServerInvocation> {
         self.configured_language_server().filter(|server| executable_exists(&server.program))
     }
 
-    pub(super) fn schedule_workspace_lsp_start(&mut self) {
+    pub(crate) fn schedule_workspace_lsp_start(&mut self) {
         self.begin_lsp_start();
     }
 
-    pub(super) fn trust_workspace(&mut self) -> Result<()> {
+    pub(crate) fn trust_workspace(&mut self) -> Result<()> {
         if self.workspace_trusted {
             return self.set_message("workspace is already trusted for this session".to_owned());
         }
@@ -26,7 +25,7 @@ impl App {
         self.set_message("workspace trusted for this session; project tools and extensions enabled".to_owned())
     }
 
-    pub(super) fn begin_lsp_start(&mut self) {
+    pub(crate) fn begin_lsp_start(&mut self) {
         // A startup owns a live child as soon as its worker is spawned. Buffer
         // navigation must wait for it and attach the new document afterward,
         // never drop the receiver and implicitly kill/restart that child.
@@ -83,7 +82,7 @@ impl App {
         }
     }
 
-    pub(super) fn poll_lsp(&mut self) -> bool {
+    pub(crate) fn poll_lsp(&mut self) -> bool {
         let Some(job) = &self.lsp_job else {
             return false;
         };
@@ -105,7 +104,7 @@ impl App {
         true
     }
 
-    pub(super) fn finish_lsp_start(&mut self, result: Result<PersistentLsp, String>) {
+    pub(crate) fn finish_lsp_start(&mut self, result: Result<PersistentLsp, String>) {
         match result {
             Ok(lsp) => {
                 self.lsps.push(lsp);
@@ -180,17 +179,17 @@ impl App {
         true
     }
 
-    pub(super) fn lsp_ready_for_active(&self) -> bool {
+    pub(crate) fn lsp_ready_for_active(&self) -> bool {
         self.active_lsp_index().is_some()
     }
 
-    pub(super) fn active_lsp_index(&self) -> Option<usize> {
+    pub(crate) fn active_lsp_index(&self) -> Option<usize> {
         let server = language_server_invocation(self.active.document.presentation_path())?;
         let root = self.lsp_root();
         self.lsps.iter().position(|lsp| lsp.server == server && lsp.root == root && lsp.document_id == self.active.document_id)
     }
 
-    pub(super) fn active_lsp_mut(&mut self) -> Option<&mut PersistentLsp> {
+    pub(crate) fn active_lsp_mut(&mut self) -> Option<&mut PersistentLsp> {
         let index = self.active_lsp_index()?;
         self.lsps.get_mut(index)
     }
@@ -235,7 +234,7 @@ impl App {
         })
     }
 
-    pub(super) fn active_lsp_client(&mut self) -> Result<(&mut LspClient, &str)> {
+    pub(crate) fn active_lsp_client(&mut self) -> Result<(&mut LspClient, &str)> {
         if let Some(job) = &self.lsp_job {
             bail!("language server is {}", if job.starting { "starting" } else { "completing another request" });
         }
@@ -252,7 +251,7 @@ impl App {
         Ok((&mut lsp.client, &lsp.uri))
     }
 
-    pub(super) fn lsp_position(&self) -> LspPosition {
+    pub(crate) fn lsp_position(&self) -> LspPosition {
         let text = self.active.editor.contents();
         let cursor = self.active.editor.primary_cursor().min(text.len());
         let line = self.active.editor.text().line_of_byte(cursor);
@@ -261,13 +260,13 @@ impl App {
         LspPosition { line: u32::try_from(line).unwrap_or(u32::MAX), character: u32::try_from(character).unwrap_or(u32::MAX) }
     }
 
-    pub(super) fn lsp_request_at_cursor(&mut self, method: &str, extra: serde_json::Value) -> Result<serde_json::Value> {
+    pub(crate) fn lsp_request_at_cursor(&mut self, method: &str, extra: serde_json::Value) -> Result<serde_json::Value> {
         let position = self.lsp_position();
         let (client, uri) = self.active_lsp_client()?;
         request_lsp_at(client, uri, method, position, extra)
     }
 
-    pub(super) fn request_lsp_completion(&mut self) -> Result<Option<CompletionSession>> {
+    pub(crate) fn request_lsp_completion(&mut self) -> Result<Option<CompletionSession>> {
         if self.active_language_server().is_none() {
             return Ok(None);
         }
@@ -303,7 +302,7 @@ impl App {
         Ok(Some(CompletionSession { revision: self.active.editor.revision(), replace: start..cursor, candidates }))
     }
 
-    pub(super) fn dispatch_lsp_cursor_request(&mut self, request: PendingLspRequest) -> Result<()> {
+    pub(crate) fn dispatch_lsp_cursor_request(&mut self, request: PendingLspRequest) -> Result<()> {
         if self.queue_lsp_request(request) { Ok(()) } else { self.start_lsp_cursor_request(request) }
     }
 
@@ -360,7 +359,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn finish_lsp_location(&mut self, method: &str, result: &serde_json::Value) -> Result<()> {
+    pub(crate) fn finish_lsp_location(&mut self, method: &str, result: &serde_json::Value) -> Result<()> {
         let locations = parse_lsp_locations(result)?;
         if locations.is_empty() {
             return self.set_message(format!("{method}: no location"));
@@ -376,7 +375,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn finish_lsp_background(&mut self, mut lsp: PersistentLsp, complete: LspCompletion) {
+    pub(crate) fn finish_lsp_background(&mut self, mut lsp: PersistentLsp, complete: LspCompletion) {
         if self.lsp_semantic_dirty && lsp.capabilities.semantic_legend.is_some() {
             lsp.semantic_due = Some(Instant::now() + LSP_SEMANTIC_IDLE_PERIOD);
         }
@@ -389,7 +388,7 @@ impl App {
         }
     }
 
-    pub(super) fn poll_lsp_semantic_due(&mut self) -> Result<bool> {
+    pub(crate) fn poll_lsp_semantic_due(&mut self) -> Result<bool> {
         if self.lsp_job.is_some() || self.pending_lsp_request.is_some() {
             return Ok(false);
         }
@@ -418,13 +417,13 @@ impl App {
         Ok(false)
     }
 
-    pub(super) fn lsp_references(&mut self) -> Result<()> {
+    pub(crate) fn lsp_references(&mut self) -> Result<()> {
         let result = self.lsp_request_at_cursor("textDocument/references", serde_json::json!({"context": {"includeDeclaration": true}}))?;
         self.quickfix = parse_lsp_locations(&result)?;
         self.start_location_picker(PickerSource::Jumps, "")
     }
 
-    pub(super) fn finish_lsp_hover(&mut self, method: &str, result: &serde_json::Value) {
+    pub(crate) fn finish_lsp_hover(&mut self, method: &str, result: &serde_json::Value) {
         let rendered = render_lsp_text(result);
         if rendered.is_empty() {
             self.close_editor_popup();
@@ -437,7 +436,7 @@ impl App {
         }
     }
 
-    pub(super) fn rename_symbol(&mut self, new_name: &str) -> Result<()> {
+    pub(crate) fn rename_symbol(&mut self, new_name: &str) -> Result<()> {
         if new_name.trim().is_empty() {
             return self.set_message("rename cancelled".to_owned());
         }
@@ -446,7 +445,7 @@ impl App {
         self.set_message(format!("renamed symbol to {new_name}"))
     }
 
-    pub(super) fn apply_lsp_workspace_edit(&mut self, workspace_edit: &serde_json::Value) -> Result<()> {
+    pub(crate) fn apply_lsp_workspace_edit(&mut self, workspace_edit: &serde_json::Value) -> Result<()> {
         self.apply_workspace_edit(serde_json::from_value(workspace_edit.clone())?)
     }
 
@@ -459,7 +458,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn apply_lsp_text_edits(&mut self, edits: Vec<LspTextEdit>) -> Result<bool> {
+    pub(crate) fn apply_lsp_text_edits(&mut self, edits: Vec<LspTextEdit>) -> Result<bool> {
         let revision = self.active.editor.revision();
         let text = self.active.editor.contents();
         let edits = lower_lsp_text_edits(self.active.document_id, revision, revision, &text, edits)?.edits;
@@ -469,7 +468,7 @@ impl App {
         Ok(true)
     }
 
-    pub(super) fn lsp_code_action(&mut self) -> Result<()> {
+    pub(crate) fn lsp_code_action(&mut self) -> Result<()> {
         let position = self.lsp_position();
         let result = {
             let (client, uri) = self.active_lsp_client()?;
@@ -502,7 +501,7 @@ impl App {
         self.set_message(title)
     }
 
-    pub(super) fn lsp_code_lens(&mut self) -> Result<()> {
+    pub(crate) fn lsp_code_lens(&mut self) -> Result<()> {
         let (client, uri) = self.active_lsp_client()?;
         let result = client.request("textDocument/codeLens", serde_json::json!({"textDocument": {"uri": uri}}))?;
         let Some(mut lens) = serde_json::from_value::<Option<Vec<CodeLens>>>(result)?.and_then(|lenses| lenses.into_iter().next()) else {
@@ -516,7 +515,7 @@ impl App {
         self.set_message(title)
     }
 
-    pub(super) fn lsp_workspace_folder(&mut self, _method: &str, add: bool) -> Result<()> {
+    pub(crate) fn lsp_workspace_folder(&mut self, _method: &str, add: bool) -> Result<()> {
         let folder = self.workspace_root();
         if add {
             if !self.workspace_folders.iter().any(|path| same_path(path, &folder)) {
@@ -530,7 +529,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn list_workspace_folders(&mut self) -> Result<()> {
+    pub(crate) fn list_workspace_folders(&mut self) -> Result<()> {
         self.message = if self.workspace_folders.is_empty() {
             "no workspace folders".to_owned()
         } else {
@@ -539,7 +538,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn execute_cdo(&mut self, command: ExCommand) -> Result<()> {
+    pub(crate) fn execute_cdo(&mut self, command: ExCommand) -> Result<()> {
         let entries = self.quickfix.clone();
         if entries.is_empty() {
             return self.set_message("quickfix list is empty".to_owned());
@@ -557,7 +556,7 @@ fn lsp_environment() -> BTreeMap<Box<str>, Box<str>> {
     sanitized_lsp_environment(env::vars())
 }
 
-pub(super) fn sanitized_lsp_environment(inherited: impl IntoIterator<Item = (String, String)>) -> BTreeMap<Box<str>, Box<str>> {
+pub(crate) fn sanitized_lsp_environment(inherited: impl IntoIterator<Item = (String, String)>) -> BTreeMap<Box<str>, Box<str>> {
     sanitized_environment(inherited).into_iter().map(|(name, value)| (name.into_boxed_str(), value.into_boxed_str())).collect()
 }
 
@@ -589,7 +588,7 @@ fn connect_lsp(request: LspConnectRequest) -> Result<PersistentLsp> {
     })
 }
 
-pub(super) fn semantic_lsp_completion(buffer_id: BufferId, revision: DocumentRevision, decorations: Result<BufferDecorations, String>) -> LspCompletion {
+pub(crate) fn semantic_lsp_completion(buffer_id: BufferId, revision: DocumentRevision, decorations: Result<BufferDecorations, String>) -> LspCompletion {
     Box::new(move |app| match decorations {
         Ok(spans) if app.buffer(buffer_id).is_some_and(|buffer| buffer.editor.revision() == revision) => {
             app.semantic_decorations.insert(buffer_id, spans);

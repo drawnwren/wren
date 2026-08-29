@@ -1,28 +1,28 @@
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FormatterInvocation {
-    pub(super) program: String,
-    pub(super) arguments: Vec<String>,
+pub(crate) struct FormatterInvocation {
+    pub(crate) program: String,
+    pub(crate) arguments: Vec<String>,
 }
 
 const FILE_ARGUMENT: &str = "$file";
 type JsonFactory = fn() -> serde_json::Value;
 
-pub(super) struct LanguageToolProfile {
+pub(crate) struct LanguageToolProfile {
     languages: &'static [&'static str],
-    pub(super) server: Option<LanguageServerProfile>,
+    pub(crate) server: Option<LanguageServerProfile>,
     formatter: Option<ToolProfile>,
     diagnostic: Option<ToolProfile>,
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct LanguageServerProfile {
-    pub(super) program: &'static str,
-    pub(super) arguments: &'static [&'static str],
-    pub(super) language_id: Option<&'static str>,
-    pub(super) initialization_options: JsonFactory,
-    pub(super) settings: JsonFactory,
+pub(crate) struct LanguageServerProfile {
+    pub(crate) program: &'static str,
+    pub(crate) arguments: &'static [&'static str],
+    pub(crate) language_id: Option<&'static str>,
+    pub(crate) initialization_options: JsonFactory,
+    pub(crate) settings: JsonFactory,
 }
 
 #[derive(Clone, Copy)]
@@ -32,7 +32,7 @@ struct ToolProfile {
     parent_directory: bool,
 }
 
-pub(super) fn language_tool_profile(language: &str) -> Option<&'static LanguageToolProfile> {
+pub(crate) fn language_tool_profile(language: &str) -> Option<&'static LanguageToolProfile> {
     static PROFILES: [LanguageToolProfile; 10] = [
         language_profile(
             &["rust"],
@@ -186,12 +186,12 @@ impl ToolProfile {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct IndentStyle {
-    pub(super) expand_tabs: bool,
-    pub(super) width: usize,
+pub(crate) struct IndentStyle {
+    pub(crate) expand_tabs: bool,
+    pub(crate) width: usize,
 }
 
-pub(super) fn detect_indent_style(text: &str) -> IndentStyle {
+pub(crate) fn detect_indent_style(text: &str) -> IndentStyle {
     let mut tab_lines = 0;
     let mut widths = Vec::new();
     for line in text.lines().take(2_000) {
@@ -211,14 +211,14 @@ pub(super) fn detect_indent_style(text: &str) -> IndentStyle {
     IndentStyle { expand_tabs: true, width }
 }
 
-pub(super) fn greatest_common_divisor(mut left: usize, mut right: usize) -> usize {
+pub(crate) fn greatest_common_divisor(mut left: usize, mut right: usize) -> usize {
     while right != 0 {
         (left, right) = (right, left % right);
     }
     left
 }
 
-pub(super) fn wrap_editor_text(source: &str, width: usize) -> String {
+pub(crate) fn wrap_editor_text(source: &str, width: usize) -> String {
     let first = source.lines().next().unwrap_or_default();
     let indentation = &first[..first.len().saturating_sub(first.trim_start().len())];
     let trimmed = first.trim_start();
@@ -258,7 +258,7 @@ pub(super) fn wrap_editor_text(source: &str, width: usize) -> String {
     output
 }
 
-pub(super) fn formatter_invocation(path: &Path) -> Option<FormatterInvocation> {
+pub(crate) fn formatter_invocation(path: &Path) -> Option<FormatterInvocation> {
     let language = bundled_language_id(path)?;
     if matches!(language, "c" | "cpp") {
         let mut arguments = vec!["--mode=c".to_owned(), "--suffix=none".to_owned()];
@@ -271,7 +271,7 @@ pub(super) fn formatter_invocation(path: &Path) -> Option<FormatterInvocation> {
     Some(FormatterInvocation { program: profile.program.to_string(), arguments: profile.arguments(path) })
 }
 
-pub(super) fn find_upward(path: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_upward(path: &Path, name: &str) -> Option<PathBuf> {
     let mut directory = path.parent();
     while let Some(current) = directory {
         let candidate = current.join(name);
@@ -283,7 +283,7 @@ pub(super) fn find_upward(path: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-pub(super) fn executable_exists(program: &str) -> bool {
+pub(crate) fn executable_exists(program: &str) -> bool {
     if program.contains(std::path::MAIN_SEPARATOR) {
         return Path::new(program).is_file();
     }
@@ -291,20 +291,20 @@ pub(super) fn executable_exists(program: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DiagnosticInvocation {
-    pub(super) program: String,
-    pub(super) arguments: Vec<String>,
-    pub(super) directory: PathBuf,
+pub(crate) struct DiagnosticInvocation {
+    pub(crate) program: String,
+    pub(crate) arguments: Vec<String>,
+    pub(crate) directory: PathBuf,
 }
 
-pub(super) fn diagnostic_invocation(path: &Path, workspace_root: &Path) -> Option<DiagnosticInvocation> {
+pub(crate) fn diagnostic_invocation(path: &Path, workspace_root: &Path) -> Option<DiagnosticInvocation> {
     let language = bundled_language_id(path)?;
     let profile = language_tool_profile(language)?.diagnostic.as_ref()?;
     let directory = profile.parent_directory.then(|| path.parent()).flatten().unwrap_or(workspace_root).to_path_buf();
     Some(DiagnosticInvocation { program: profile.program.to_string(), arguments: profile.arguments(path), directory })
 }
 
-pub(super) fn parse_diagnostic_line(line: &str, directory: &Path) -> Option<QuickfixEntry> {
+pub(crate) fn parse_diagnostic_line(line: &str, directory: &Path) -> Option<QuickfixEntry> {
     let line = line.trim();
     if line.is_empty() {
         return None;

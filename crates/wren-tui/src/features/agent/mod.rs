@@ -1,4 +1,6 @@
-use super::*;
+use crate::*;
+
+pub mod entrypoint;
 
 const AGENT_SESSION_HEADER_ROWS: usize = 1;
 const MAX_LIVE_AGENT_SESSIONS: usize = 32;
@@ -6,7 +8,7 @@ const MAX_LIVE_AGENT_SESSIONS: usize = 32;
 impl App {
     /// Attach ACP as soon as the first buffer opens. `AcpClient::start` only
     /// creates a bounded worker; process startup and initialize happen there.
-    pub(super) fn start_agent_protocol(&mut self) {
+    pub(crate) fn start_agent_protocol(&mut self) {
         if self.agent_hub.client.is_some() {
             return;
         }
@@ -14,7 +16,7 @@ impl App {
         self.start_agent_protocol_in(program, vec!["acp".into()]);
     }
 
-    pub(super) fn start_agent_protocol_in(&mut self, program: impl Into<PathBuf>, arguments: Vec<Box<str>>) {
+    pub(crate) fn start_agent_protocol_in(&mut self, program: impl Into<PathBuf>, arguments: Vec<Box<str>>) {
         self.agent_hub.session_list_ready = false;
         match AcpClient::start(program, arguments, self.root_workspace.clone()) {
             Ok(client) => self.agent_hub.client = Some(client),
@@ -22,7 +24,7 @@ impl App {
         }
     }
 
-    pub(super) fn toggle_agent_sidebar(&mut self) -> Result<()> {
+    pub(crate) fn toggle_agent_sidebar(&mut self) -> Result<()> {
         if self.agent_sidebar_visible {
             self.agent_sidebar_visible = false;
             self.input_focus = InputFocus::Editor;
@@ -31,7 +33,7 @@ impl App {
         self.open_agent_sidebar()
     }
 
-    pub(super) fn open_agent_sidebar(&mut self) -> Result<()> {
+    pub(crate) fn open_agent_sidebar(&mut self) -> Result<()> {
         self.start_agent_protocol();
         self.close_editor_popup();
         self.prompt = None;
@@ -45,7 +47,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(super) fn open_agent_sidebar_in(&mut self, program: &str, arguments: &[&str]) -> Result<()> {
+    pub(crate) fn open_agent_sidebar_in(&mut self, program: &str, arguments: &[&str]) -> Result<()> {
         self.close_editor_popup();
         let (rows, columns) = self.agent_terminal_dimensions();
         let terminal = PtySession::spawn_in(program, arguments, rows, columns, &self.root_workspace)?;
@@ -58,7 +60,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn start_ai_task(&mut self, prompt: &str) -> Result<()> {
+    pub(crate) fn start_ai_task(&mut self, prompt: &str) -> Result<()> {
         self.open_agent_sidebar()?;
         let prompt = prompt.trim();
         if prompt.is_empty() {
@@ -116,7 +118,7 @@ impl App {
         self.set_message(format!("resuming {} in OMP…", session.title.as_deref().unwrap_or("OMP session")))
     }
 
-    pub(super) fn spawn_observed_omp(
+    pub(crate) fn spawn_observed_omp(
         &self,
         program: &str,
         arguments: &[&str],
@@ -152,7 +154,7 @@ impl App {
         self.set_message(format!("{name} is working"))
     }
 
-    pub(super) fn begin_agent_rendered_replay(&mut self, index: usize) {
+    pub(crate) fn begin_agent_rendered_replay(&mut self, index: usize) {
         let Some(frame) = self.agent_rendered_frame(index) else {
             return;
         };
@@ -207,7 +209,7 @@ impl App {
         self.message = format!("{} acknowledged", session.name);
     }
 
-    pub(super) fn poll_agent_terminal(&mut self) -> Result<bool> {
+    pub(crate) fn poll_agent_terminal(&mut self) -> Result<bool> {
         let mut changed = false;
         let mut events = Vec::with_capacity(64);
         let mut exits = Vec::new();
@@ -303,7 +305,7 @@ impl App {
         }
     }
 
-    pub(super) fn capture_pending_agent_replay(&mut self, index: usize, terminal_changed: bool) {
+    pub(crate) fn capture_pending_agent_replay(&mut self, index: usize, terminal_changed: bool) {
         let ready = {
             let pending = &mut self.agent_hub.sessions[index].pending_replay_metadata;
             if terminal_changed {
@@ -348,7 +350,7 @@ impl App {
         Ok(changed)
     }
 
-    pub(super) fn handle_omp_acp_event(&mut self, index: usize, event: OmpAcpBridgeEvent) -> Result<()> {
+    pub(crate) fn handle_omp_acp_event(&mut self, index: usize, event: OmpAcpBridgeEvent) -> Result<()> {
         let Some(session) = self.agent_hub.sessions.get(index) else {
             return Ok(());
         };
@@ -636,7 +638,7 @@ impl App {
         )
     }
 
-    pub(super) fn apply_agent_sidebar(&self, layout: &mut ViewportLayout, grid: DesiredGrid) -> DesiredGrid {
+    pub(crate) fn apply_agent_sidebar(&self, layout: &mut ViewportLayout, grid: DesiredGrid) -> DesiredGrid {
         if !self.agent_sidebar_visible {
             return grid;
         }
@@ -681,7 +683,7 @@ impl App {
             .collect()
     }
 
-    pub(super) fn handle_agent_input(&mut self, input: TerminalInput) -> Result<()> {
+    pub(crate) fn handle_agent_input(&mut self, input: TerminalInput) -> Result<()> {
         self.handle_agent_terminal_input(input)
     }
 
@@ -765,7 +767,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn send_agent_mouse_input(&mut self, event: &TerminalInput) -> Result<()> {
+    pub(crate) fn send_agent_mouse_input(&mut self, event: &TerminalInput) -> Result<()> {
         if let TerminalInput::Mouse { action: MouseAction::Click, column, row: 0 } = event
             && let Some(start) = ViewportLayout::terminal_sidebar_column_for_size(self.viewport_columns, self.viewport_rows)
             && *column > start
@@ -812,7 +814,7 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn send_active_agent_input(&mut self, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn send_active_agent_input(&mut self, bytes: &[u8]) -> Result<()> {
         let Some(index) = self.agent_hub.active else {
             return Ok(());
         };
@@ -835,7 +837,7 @@ impl App {
         }
     }
 
-    pub(super) fn agent_local_mouse_event(&self, event: &TerminalInput) -> Option<TerminalInput> {
+    pub(crate) fn agent_local_mouse_event(&self, event: &TerminalInput) -> Option<TerminalInput> {
         let start = ViewportLayout::terminal_sidebar_column_for_size(self.viewport_columns, self.viewport_rows)?.saturating_add(1);
         match event {
             TerminalInput::Mouse { action, column, row } if *row >= AGENT_SESSION_HEADER_ROWS => {
@@ -845,7 +847,7 @@ impl App {
         }
     }
 
-    pub(super) fn resize_agent_terminal(&mut self) {
+    pub(crate) fn resize_agent_terminal(&mut self) {
         let (rows, columns) = self.agent_terminal_dimensions();
         let mut errors = Vec::new();
         for session in &mut self.agent_hub.sessions {
@@ -858,7 +860,7 @@ impl App {
         }
     }
 
-    pub(super) fn agent_terminal_dimensions(&self) -> (u16, u16) {
+    pub(crate) fn agent_terminal_dimensions(&self) -> (u16, u16) {
         let inner_columns = ViewportLayout::terminal_sidebar_column_for_size(self.viewport_columns, self.viewport_rows)
             .map_or(1, |column| self.viewport_columns.saturating_sub(column.saturating_add(1)));
         let terminal_rows = self.viewport_rows.saturating_sub(AGENT_SESSION_HEADER_ROWS).max(1);

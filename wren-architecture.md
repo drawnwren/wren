@@ -1,5 +1,12 @@
 # wren — architecture
 
+Wren assumes many contributors arrive with a narrow prompt, a few nearby
+files, and no complete model of the editor. The locally obvious change should
+be the globally correct change. Product work therefore adds an isolated
+feature folder with a reserved `entrypoint.rs`; `wren-host` never imports
+`wren-tui`; durable client values have one writer; forbidden edges fail in
+CI. See [`docs/decisions/0003-agent-friendly-architecture.md`](docs/decisions/0003-agent-friendly-architecture.md).
+
 Placement rule: **computation runs on the side of the latency boundary that
 holds the data it needs.** Consistency is organized into four domains — the
 architecture's distinguishing claim is being able to say exactly which edits

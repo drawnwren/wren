@@ -23,6 +23,8 @@ jobs:
         run: nix develop --command cargo deny check
       - name: Layer policy
         run: nix develop --command python3 scripts/layer-check.py
+      - name: Architecture policy
+        run: nix develop --command python3 scripts/architecture-check.py
       - name: Tests
         run: nix develop --command cargo nextest run --workspace --locked
 
